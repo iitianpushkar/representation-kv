@@ -45,7 +45,7 @@ def load_model_and_tokenizer(model_path: str):
     return model, tokenizer
 
 
-def run_condition(args, model=None, tokenizer=None):
+def run_condition(args, model=None, tokenizer=None, compressor_factory=None):
     if not torch.cuda.is_available():
         raise RuntimeError("The LongBench runner requires one CUDA GPU")
     if args.mode == "compressed" and not 0 < args.ratio <= 1:
@@ -64,7 +64,8 @@ def run_condition(args, model=None, tokenizer=None):
         model, tokenizer = load_model_and_tokenizer(args.model_path)
         log.info("MODEL_LOAD_DONE seconds=%.2f", time.perf_counter() - load_start)
     max_context = min(args.max_context, model.config.max_position_embeddings)
-    compressor = CompressedQwen(model, args.ratio) if args.mode == "compressed" else None
+    compressor = ((compressor_factory or CompressedQwen)(model, args.ratio)
+                  if args.mode == "compressed" else None)
 
     for task in args.tasks:
         task_start = time.perf_counter()

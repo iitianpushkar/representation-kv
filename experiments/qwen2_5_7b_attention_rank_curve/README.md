@@ -1,0 +1,126 @@
+# Qwen2.5-7B cross-layer attention-rank retention
+
+This experiment selects persistent prompt K/V after each layer's **full causal
+prefill attention**. It does not prune hidden states or generated-token K/V.
+The runner follows the existing LongBench protocol and writes to a separate
+output directory.
+
+## Method
+
+At each layer, the final 32 prompt queries vote for earlier prefix keys using
+causally masked attention probabilities. The votes are summed across queries,
+max-pooled with width 7, averaged across query heads, and converted to
+percentile ranks among prefix tokens. Query heads in a GQA group share the
+corresponding KV head. Pooling is performed on each query head before averaging.
+
+Layer 1 retains every token and initializes each prefix token's reference
+percentile. At each later layer, a prefix token's score is its current
+percentile minus its percentile at the **last layer where it was retained**.
+The top `ceil(ratio * prefix_tokens)` prefix tokens are stored, plus the entire
+observation window. The reference is updated only for selected tokens; a token
+not kept in one layer remains eligible at the next layer. Tied scores favor
+earlier positions. If the prompt is shorter than the observation window, all
+tokens are retained. All generated K/V are appended without pruning.
+
+The requested ratio applies to the prefix in layers after Layer 1. Measured
+global retention is higher because Layer 1 and the observation window are
+fully retained, and it rises during generation as all new K/V are appended.
+Compare conditions using measured KV bytes or measured global retention.
+
+## Setup and execution
+
+On the login node, follow the root README to create `.venv`, install this
+package, and download the Qwen2.5-7B-Instruct checkpoint to
+`models/qwen2.5-7b-instruct/`. The LongBench v1 files are committed here.
+From the repository root:
+
+```bash
+source .venv/bin/activate
+python scripts/verify_attention_rank_small.py
+python scripts/run_attention_rank_curve.py --verify-only
+```
+
+The preflight checks model and data paths without loading the GPU model or
+writing results. In an H100 allocation, run a separate smoke experiment:
+
+```bash
+python -u scripts/run_attention_rank_curve.py \
+  --output-dir results/qwen2_5_7b_attention_rank_smoke \
+  --tasks hotpotqa --limit 2 --max-context 4096 --max-new-tokens 16
+```
+
+Submit the full run **from the repository root**:
+
+```bash
+sbatch jobs/run_attention_rank_curve.slurm
+```
+
+The Slurm file requests one GPU, eight CPUs, 80 GiB system memory, and 48
+hours. Adjust resource directives to your Rorqual partition and account if
+needed. It activates `.venv` and launches the final Python runner. Resume an
+interrupted run with the same command; completed examples are skipped. The
+runner rejects a changed run configuration in the same output directory.
+
+The default ratios are 100%, 70%, 50%, 30%, 20%, 10%, 5%, and 1%. The five
+default tasks are Qasper, HotpotQA, 2WikiMultihopQA, GovReport, and
+PassageRetrieval-en. The checkpoint loads once for the entire sweep. A
+100%-retention token comparison against unmodified Qwen runs before the sweep.
+
+### Four-GPU single-node run
+
+For the cluster paths and MIG GPU type supplied for this experiment, submit:
+
+```bash
+sbatch jobs/run_attention_rank_curve_4gpu.slurm
+```
+
+This requests one node with four `3g.40gb` H100 MIG devices via
+`--gpus-per-node`, four tasks, four CPUs per task, 48 GiB host RAM, and 48
+hours. The `srun` step binds one allocated GPU to each task. Worker model
+loads are serialized with a file lock to avoid four simultaneous CPU copies;
+inference still runs in parallel after each model reaches its GPU. The job first checks
+the 100% cache against unmodified Qwen on one GPU. It then launches four
+independent processes through `srun`; each loads Qwen once on its own visible
+GPU and runs two ratios. The default assignment is:
+
+| Worker | Ratios |
+| --- | --- |
+| 0 | 100%, 20% |
+| 1 | 70%, 10% |
+| 2 | 50%, 5% |
+| 3 | 30%, 1% |
+
+Each ratio writes to its usual `rXXX/` directory, so workers do not write the
+same prediction or score files. After all workers finish successfully, the
+job checks that every task has its expected example indices and score file,
+then writes the combined summary and plots. A worker failure stops the job
+before finalization. Resubmitting the same script resumes finished examples;
+the successful baseline check is reused. `worker_0.log` through
+`worker_3.log` provide separate progress logs. `parallel_plan.json` records
+the ratio assignment. The batch script uses the project and virtualenv paths
+from the supplied cluster example; adjust them if those paths differ.
+
+The shared output directory and run configuration are compatible with the
+single-GPU script when its arguments match. Do not run single-GPU and
+four-GPU jobs simultaneously against the same output directory. Confirm that
+the chosen node can allocate four of the requested MIG devices; the resource
+name and per-node availability are cluster specific. A 40 GiB MIG device is
+still responsible for a complete Qwen model and one condition at a time.
+
+## Outputs and limits
+
+The run root is `results/qwen2_5_7b_attention_rank_curve/`. It contains
+`run.log`, `run_config.json`, `baseline_check.json`, `curve_summary.csv`,
+`curve_summary.json`, plots, and a truncation report. Each ratio directory
+contains prediction JSONL, official LongBench `scores.json`, and per-example
+NPZ traces. Traces record each prompt token's percentile, signed difference,
+selection decision, and previous retained layer. Observation-window values
+are NaN because they are protected rather than ranked. The decode trace
+records that all processed generated tokens were retained.
+
+The method adds an observation-query attention calculation after full prefill
+attention. Prefill FLOPs and peak memory are not reduced. This research path
+supports one unpadded sequence, greedy decoding, and the pinned Qwen2.5 and
+Transformers versions. The smoke run's shortened prompts and answers are for
+correctness checks, not quality comparison. No full Qwen run is included in
+this repository.

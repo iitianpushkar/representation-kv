@@ -60,6 +60,10 @@ completed ratio. Run the same command again to resume in the same output
 directory; completed examples are skipped. There is no saved-config comparison
 and no committed Slurm job file.
 
+The separate [cross-layer attention-rank experiment](experiments/qwen2_5_7b_attention_rank_curve/README.md)
+uses SnapKV-style prefill attention votes and a last-retained-layer Top-K rule;
+it includes single-GPU and four-GPU Slurm submission scripts under `jobs/`.
+
 ## Outputs
 
 The curve writes timestamped progress to stdout and appends the same messages
