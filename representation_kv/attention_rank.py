@@ -16,10 +16,11 @@ def attention_percentiles(
     query: torch.Tensor, key: torch.Tensor, window: int, kernel: int,
     scale: float, groups: int,
 ) -> torch.Tensor:
-    """Rank pooled observation-window votes over prefix positions.
+    """Rank observation-window votes over prefix positions.
 
-    Query heads sharing a KV head vote separately; their pooled votes are
-    averaged, yielding one token score for the shared-token cache policy.
+    Query heads sharing a KV head vote separately; their votes are averaged,
+    yielding one token score for the shared-token cache policy. Optional
+    pooling is available for an ablation when ``kernel`` is greater than one.
     Ties are resolved by original position for reproducibility.
     """
     length = key.shape[2]
@@ -39,9 +40,10 @@ def attention_percentiles(
     logits.masked_fill_(key_positions[None, :] > query_positions[:, None],
                         torch.finfo(logits.dtype).min)
     votes = torch.softmax(logits, dim=-1)[..., :prefix].sum(dim=-2)
-    pooled = F.max_pool1d(votes, kernel_size=kernel, stride=1,
-                          padding=kernel // 2)
-    scores = pooled.mean(dim=1)[0]
+    if kernel > 1:
+        votes = F.max_pool1d(votes, kernel_size=kernel, stride=1,
+                             padding=kernel // 2)
+    scores = votes.mean(dim=1)[0]
     order = torch.argsort(scores, stable=True)
     ranks = torch.empty(prefix, device=key.device, dtype=torch.long)
     ranks[order] = torch.arange(prefix, device=key.device)
@@ -52,7 +54,7 @@ class AttentionRankCache(RetainedCache):
     """Top-K prefix by percentile change from each token's last kept layer."""
 
     def __init__(self, layers: int, ratio: float, window: int = 32,
-                 kernel: int = 7):
+                 kernel: int = 1):
         super().__init__(layers, ratio)
         if window < 1 or kernel < 1 or kernel % 2 != 1:
             raise ValueError("window must be positive and kernel must be positive odd")

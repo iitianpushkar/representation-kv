@@ -9,9 +9,10 @@ output directory.
 
 At each layer, the final 32 prompt queries vote for earlier prefix keys using
 causally masked attention probabilities. The votes are summed across queries,
-max-pooled with width 7, averaged across query heads, and converted to
-percentile ranks among prefix tokens. Query heads in a GQA group share the
-corresponding KV head. Pooling is performed on each query head before averaging.
+averaged across query heads, and converted to percentile ranks among prefix
+tokens. Query heads in a GQA group share the corresponding KV head. There is
+no positional max pooling in the default method. An optional `--kernel 7`
+ablation applies pooling before head averaging.
 
 Layer 1 retains every token and initializes each prefix token's reference
 percentile. At each later layer, a prefix token's score is its current
@@ -109,7 +110,9 @@ still responsible for a complete Qwen model and one condition at a time.
 
 ## Outputs and limits
 
-The run root is `results/qwen2_5_7b_attention_rank_curve/`. It contains
+The default run root is `results/qwen2_5_7b_attention_rank_no_pool_curve/`.
+It is separate from any earlier pooled run; do not combine their result files.
+The root contains
 `run.log`, `run_config.json`, `baseline_check.json`, `curve_summary.csv`,
 `curve_summary.json`, plots, and a truncation report. Each ratio directory
 contains prediction JSONL, official LongBench `scores.json`, and per-example

@@ -32,11 +32,12 @@ def make_parser():
     parser.add_argument("--longbench-code", default=str(REPO_ROOT / "third_party/LongBench"))
     parser.add_argument("--data-dir", default=str(REPO_ROOT / "datasets/longbench-v1"))
     parser.add_argument("--output-dir", default=str(
-        REPO_ROOT / "results/qwen2_5_7b_attention_rank_curve"))
+        REPO_ROOT / "results/qwen2_5_7b_attention_rank_no_pool_curve"))
     parser.add_argument("--tasks", nargs="+", default=list(DEFAULT_TASKS), choices=DEFAULT_TASKS)
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--window", type=int, default=32)
-    parser.add_argument("--kernel", type=int, default=7)
+    parser.add_argument("--kernel", type=int, default=1,
+                        help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None)

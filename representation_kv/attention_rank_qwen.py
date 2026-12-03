@@ -12,7 +12,7 @@ from .qwen import CompressedQwen
 
 class AttentionRankQwen(CompressedQwen):
     def __init__(self, model: torch.nn.Module, ratio: float, window: int = 32,
-                 kernel: int = 7):
+                 kernel: int = 1):
         super().__init__(model, ratio)
         self.cache = AttentionRankCache(model.config.num_hidden_layers, ratio,
                                         window, kernel)

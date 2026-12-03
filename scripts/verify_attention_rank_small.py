@@ -23,13 +23,13 @@ def main():
     model.config._attn_implementation = "sdpa"
     prompt = torch.randint(0, 128, (1, 13))
     full = generate_full(model, prompt, 5, None)
-    exact = AttentionRankQwen(model, 1.0, window=3, kernel=3).generate(
+    exact = AttentionRankQwen(model, 1.0, window=3).generate(
         prompt, 5, None)
     assert full.token_ids == exact.token_ids
     assert exact.layer_counts_prefill == [13] * 4
     assert exact.layer_counts_final == [17] * 4
 
-    compressed = AttentionRankQwen(model, 0.5, window=3, kernel=3)
+    compressed = AttentionRankQwen(model, 0.5, window=3)
     result = compressed.generate(prompt, 5, None)
     assert result.layer_counts_prefill == [13, 8, 8, 8]
     assert result.layer_counts_final == [17, 12, 12, 12]
@@ -38,6 +38,7 @@ def main():
         path = Path(folder) / "trace.npz"
         compressed.cache.save_trace(path)
         with np.load(path) as trace:
+            assert int(trace["pooling_kernel"]) == 1
             percentile = trace["prefill_percentile"][:, :10]
             delta = trace["prefill_delta"][:, :10]
             selected = trace["prefill_selected"][:, :10]
