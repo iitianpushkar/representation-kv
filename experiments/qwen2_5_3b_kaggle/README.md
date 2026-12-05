@@ -16,6 +16,13 @@ two-GPU launcher below uses both T4s independently.
 
 ## Kaggle notebook setup
 
+For a ready-to-import notebook, use
+[`attention_rank_2gpu_kaggle.ipynb`](attention_rank_2gpu_kaggle.ipynb).
+It installs dependencies, checks the attached Dataset, runs a two-example
+smoke test, and launches the full HotpotQA curve on both T4s at 4096 tokens.
+Attach the updated repository Dataset, enable Internet, and select GPU T4 ×2
+before running all cells.
+
 1. Attach this repository as a Kaggle Dataset. Its directory under
    `/kaggle/input` is read-only.
 2. Enable Internet and a GPU accelerator (two T4s for the two-GPU launcher).
