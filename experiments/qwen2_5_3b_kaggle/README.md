@@ -18,11 +18,10 @@ two-GPU launcher below uses both T4s independently.
 
 1. Attach this repository as a Kaggle Dataset. Its directory under
    `/kaggle/input` is read-only.
-2. Enable a GPU accelerator. Enable Internet if you need to install packages
-   or download the model. Alternatively, attach the model checkpoint as a
-   separate Kaggle input.
-3. Run the following cells. Replace the model path in the offline option with
-   the actual attached checkpoint directory.
+2. Enable Internet and a GPU accelerator (two T4s for the two-GPU launcher).
+   The runner downloads the model from Hugging Face when the actual run starts.
+   Alternatively, attach the checkpoint as a Kaggle input and pass `--model-path`.
+3. Run the following cells.
 
 Find the attached repository:
 
@@ -48,29 +47,16 @@ subprocess.run([
 ], check=True)
 ```
 
-Obtain the model with Internet enabled:
-
-```python
-from huggingface_hub import snapshot_download
-model_path = snapshot_download(
-    repo_id="Qwen/Qwen2.5-3B-Instruct",
-    local_dir="/kaggle/working/qwen2.5-3b-instruct",
-)
-```
-
-For an attached offline model dataset, set `model_path` to its directory
-instead. It must contain `config.json`, tokenizer files, and the safetensors
-shards or index.
-
-Check inputs without loading the model on GPU, then run a two-example smoke
-test in its own output directory:
+`--verify-only` checks the task data and arguments without downloading or
+loading the model. The first actual run downloads the checkpoint to
+`/kaggle/working/qwen2.5-3b-instruct`; later runs in the same session reuse it.
+Then run a two-example smoke test in its own output directory:
 
 ```python
 runner = str(repo / "scripts/run_attention_rank_kaggle.py")
-subprocess.run([sys.executable, runner, "--model-path", str(model_path),
-                "--verify-only"], check=True)
+subprocess.run([sys.executable, runner, "--verify-only"], check=True)
 subprocess.run([
-    sys.executable, runner, "--model-path", str(model_path),
+    sys.executable, runner,
     "--task", "hotpotqa", "--limit", "2", "--max-context", "4096",
     "--max-new-tokens", "16", "--output-dir",
     "/kaggle/working/qwen3b_hotpotqa_smoke",
@@ -80,8 +66,7 @@ subprocess.run([
 Run the full 200-example HotpotQA task at the runner's eight default ratios:
 
 ```python
-subprocess.run([sys.executable, runner, "--model-path", str(model_path),
-                "--task", "hotpotqa"], check=True)
+subprocess.run([sys.executable, runner, "--task", "hotpotqa"], check=True)
 ```
 
 ### Use both Kaggle T4 GPUs
@@ -95,15 +80,14 @@ project:
 repo = Path("/kaggle/input/datasets/pushkarsingh2005/kv-cache")
 runner2 = str(repo / "scripts/run_attention_rank_kaggle_2gpu.py")
 assert Path(runner2).exists(), "Refresh the attached repo Dataset version"
-subprocess.run([sys.executable, runner2, "--model-path", str(model_path),
-                "--verify-only"], check=True)
+subprocess.run([sys.executable, runner2, "--verify-only"], check=True)
 ```
 
 First check the two-GPU path on two examples in a separate directory:
 
 ```python
 subprocess.run([
-    sys.executable, runner2, "--model-path", str(model_path),
+    sys.executable, runner2,
     "--task", "hotpotqa", "--limit", "2", "--max-context", "4096",
     "--max-new-tokens", "16", "--output-dir",
     "/kaggle/working/qwen3b_hotpotqa_2gpu_smoke",
@@ -113,8 +97,7 @@ subprocess.run([
 Then run all 200 HotpotQA examples and eight ratios:
 
 ```python
-subprocess.run([sys.executable, runner2, "--model-path", str(model_path),
-                "--task", "hotpotqa"], check=True)
+subprocess.run([sys.executable, runner2, "--task", "hotpotqa"], check=True)
 ```
 
 The launcher runs the baseline check on T4 number 0, then starts two model
@@ -127,6 +110,10 @@ plots. Repeating the same command resumes completed examples. Worker logs and
 `parallel_plan.json` are written under the output root. The single- and
 two-GPU runners can resume each other's output with identical settings, but
 must not run simultaneously against the same directory.
+
+For an attached offline checkpoint, add `"--model-path", "/kaggle/input/.../model"`
+to the runner command. The directory must contain `config.json`, tokenizer
+files, and the safetensors checkpoint. This skips the Hugging Face download.
 
 Each T4 must hold its own model and attention calculation. The default 8192
 token context may be too large for some T4 software configurations; start with

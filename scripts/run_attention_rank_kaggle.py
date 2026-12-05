@@ -31,12 +31,14 @@ from score_longbench import score_condition
 
 
 DEFAULT_RATIOS = (1.0, 0.7, 0.5, 0.3, 0.2, 0.1, 0.05, 0.01)
+MODEL_REPO = "Qwen/Qwen2.5-3B-Instruct"
+DEFAULT_MODEL_PATH = Path("/kaggle/working/qwen2.5-3b-instruct")
 
 
 def make_parser():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-path", required=True,
-                        help="Local Qwen2.5-3B-Instruct checkpoint directory")
+    parser.add_argument("--model-path", default=None,
+                        help="Optional local checkpoint; otherwise download from Hugging Face")
     parser.add_argument("--task", choices=DEFAULT_TASKS, default="hotpotqa")
     parser.add_argument("--longbench-code", default=str(REPO_ROOT / "third_party/LongBench"))
     parser.add_argument("--data-dir", default=str(REPO_ROOT / "datasets/longbench-v1"))
@@ -59,6 +61,42 @@ def parse_args():
     return make_parser().parse_args()
 
 
+def checkpoint_files_present(model_path: Path) -> bool:
+    if not (model_path / "config.json").exists() or not (model_path / "tokenizer_config.json").exists():
+        return False
+    index_path = model_path / "model.safetensors.index.json"
+    if index_path.exists():
+        try:
+            shards = set(json.loads(index_path.read_text())["weight_map"].values())
+        except (KeyError, ValueError, TypeError):
+            return False
+        return bool(shards) and all((model_path / name).exists() for name in shards)
+    return (model_path / "model.safetensors").exists()
+
+
+def ensure_model_path(model_path: str | None) -> str:
+    if model_path is not None:
+        return str(Path(model_path).expanduser().resolve())
+    destination = DEFAULT_MODEL_PATH
+    if not checkpoint_files_present(destination):
+        log.info("MODEL_DOWNLOAD_START repo=%s destination=%s", MODEL_REPO, destination)
+        start = time.perf_counter()
+        try:
+            from huggingface_hub import snapshot_download
+            snapshot_download(repo_id=MODEL_REPO, local_dir=str(destination),
+                              ignore_patterns=["*.bin", "*.h5", "*.msgpack", "*.onnx", "*.tflite", "*.gguf"])
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not download {MODEL_REPO}. Enable Kaggle Internet or pass "
+                "--model-path with an attached checkpoint."
+            ) from exc
+        log.info("MODEL_DOWNLOAD_DONE seconds=%.2f destination=%s",
+                 time.perf_counter() - start, destination)
+    else:
+        log.info("MODEL_DOWNLOAD_SKIPPED checkpoint=%s", destination)
+    return str(destination)
+
+
 def verify_inputs(args):
     names = [ratio_name(ratio) for ratio in args.ratios]
     if not names or args.ratios[0] != 1.0:
@@ -72,29 +110,24 @@ def verify_inputs(args):
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
         raise ValueError("--max-new-tokens must be positive")
 
-    model_path = Path(args.model_path).expanduser().resolve()
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"Missing model config: {config_path}")
-    config = json.loads(config_path.read_text())
-    if config.get("model_type") != "qwen2" or config.get("num_hidden_layers") != 36:
-        raise ValueError("Expected Qwen2.5-3B-Instruct (36 Qwen2 layers)")
-    index_path = model_path / "model.safetensors.index.json"
-    if not index_path.exists() and not (model_path / "model.safetensors").exists():
-        raise FileNotFoundError(f"Missing safetensors checkpoint under {model_path}")
-    if index_path.exists():
-        shards = set(json.loads(index_path.read_text())["weight_map"].values())
-        missing = sorted(name for name in shards if not (model_path / name).exists())
-        if missing:
-            raise FileNotFoundError(f"Missing checkpoint shards: {missing}")
-    if not (model_path / "tokenizer_config.json").exists():
-        raise FileNotFoundError(f"Missing tokenizer under {model_path}")
+    model_path = Path(args.model_path).expanduser().resolve() if args.model_path else None
+    max_position_embeddings = 32768
+    if model_path is not None:
+        config_path = model_path / "config.json"
+        if not config_path.exists():
+            raise FileNotFoundError(f"Missing model config: {config_path}")
+        config = json.loads(config_path.read_text())
+        if config.get("model_type") != "qwen2" or config.get("num_hidden_layers") != 36:
+            raise ValueError("Expected Qwen2.5-3B-Instruct (36 Qwen2 layers)")
+        if not checkpoint_files_present(model_path):
+            raise FileNotFoundError(f"Missing tokenizer or safetensors checkpoint under {model_path}")
+        max_position_embeddings = config["max_position_embeddings"]
 
     prompts, maximums = task_configs(args.longbench_code)
     if args.task not in prompts or args.task not in maximums:
         raise ValueError(f"Missing official LongBench config for {args.task}")
     max_new = args.max_new_tokens or maximums[args.task]
-    if not max_new < args.max_context <= config["max_position_embeddings"]:
+    if not max_new < args.max_context <= max_position_embeddings:
         raise ValueError("max-context must exceed generation length and fit the model")
     source = Path(args.data_dir).expanduser().resolve() / f"{args.task}.jsonl"
     if not source.exists():
@@ -104,7 +137,8 @@ def verify_inputs(args):
     if first is None or not {"context", "input", "answers", "all_classes"} <= first.keys():
         raise ValueError(f"Invalid LongBench task file: {source}")
     official_root(args.longbench_code)
-    log.info("INPUT_READY model=%s task=%s ratios=%s max_context=%d", model_path,
+    log.info("INPUT_READY model=%s task=%s ratios=%s max_context=%d",
+             model_path or f"{MODEL_REPO} (download on run)",
              args.task, ",".join(names), args.max_context)
     return names
 
@@ -136,6 +170,8 @@ def main():
         return
     if not torch.cuda.is_available():
         raise RuntimeError("Enable a Kaggle GPU accelerator before running")
+    args.model_path = ensure_model_path(args.model_path)
+    verify_inputs(args)
     root.mkdir(parents=True, exist_ok=True)
     run_config = {key: value for key, value in vars(args).items() if key != "verify_only"}
     config_path = root / "run_config.json"

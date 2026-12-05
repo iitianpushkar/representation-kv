@@ -23,7 +23,7 @@ from representation_kv.longbench import records
 from representation_kv.progress import configure_logging, log
 from plot_results import plot_summary
 from run_attention_rank_curve import check_full_baseline
-from run_attention_rank_kaggle import load_model, make_parser, verify_inputs
+from run_attention_rank_kaggle import ensure_model_path, load_model, make_parser, verify_inputs
 from run_curve import ratio_name, write_summary
 from run_longbench import run_condition
 from score_longbench import score_condition
@@ -182,6 +182,8 @@ def main():
         log.info("VERIFY_ONLY_DONE no_gpu_model_loaded=true no_results_written=true")
         return
     devices = visible_devices()
+    args.model_path = ensure_model_path(args.model_path)
+    verify_inputs(args)
     root.mkdir(parents=True, exist_ok=True)
     config_file = check_config(args, root)
     plan = {str(index): [ratio_name(ratio) for ratio in args.ratios[index::2]]
