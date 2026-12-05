@@ -126,7 +126,10 @@ def run_condition(args, model=None, tokenizer=None, compressor_factory=None):
                 prediction = tokenizer.decode(result.token_ids, skip_special_tokens=True)
                 prefill_ratios = [count / input_ids.shape[1]
                                   for count in result.layer_counts_prefill]
-                processed_tokens = result.layer_counts_final[0]
+                # The last sampled token is not passed through the model, so
+                # only earlier generated tokens have cache entries. Do not
+                # infer this from layer 0: SnapKV may compress that layer.
+                processed_tokens = input_ids.shape[1] + len(result.token_ids) - 1
                 final_ratios = [count / processed_tokens
                                 for count in result.layer_counts_final]
                 row = {

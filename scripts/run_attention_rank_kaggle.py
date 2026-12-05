@@ -22,6 +22,7 @@ import torch
 from transformers import AutoTokenizer, Qwen2ForCausalLM
 
 from representation_kv.attention_rank_qwen import AttentionRankQwen
+from representation_kv.snapkv_qwen import SnapKVQwen
 from representation_kv.chunked_attention import (
     CHUNK_SIZE_ENV, prefill_chunk_size, register_qwen_chunked_attention,
 )
@@ -49,9 +50,13 @@ def make_parser():
     parser.add_argument("--output-dir", default=None,
                         help="Defaults to /kaggle/working with a task-specific name")
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
+    parser.add_argument("--method", choices=("attention_rank", "snapkv"),
+                        default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--kernel", type=int, default=1,
                         help="Optional odd-width max pooling; 1 disables pooling")
+    parser.add_argument("--snapkv-kernel", type=int, default=5,
+                        help="Odd-width average pooling kernel for SnapKV")
     parser.add_argument("--max-context", type=int, default=8192,
                         help="Model context including reserved generation tokens")
     parser.add_argument("--prefill-chunk-size", type=int, default=128,
@@ -109,8 +114,9 @@ def verify_inputs(args):
         raise ValueError("The first ratio must be 1.0 for the full-cache check")
     if len(names) != len(set(names)) or args.ratios != sorted(args.ratios, reverse=True):
         raise ValueError("Ratios must be unique whole percentages in descending order")
-    if args.window < 1 or args.kernel < 1 or args.kernel % 2 != 1:
-        raise ValueError("Window must be positive and kernel must be positive odd")
+    if (args.window < 1 or args.kernel < 1 or args.kernel % 2 != 1
+            or args.snapkv_kernel < 1 or args.snapkv_kernel % 2 != 1):
+        raise ValueError("Window must be positive and pooling kernels must be positive odd")
     if args.limit is not None and args.limit < 1:
         raise ValueError("--limit must be positive")
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
@@ -145,10 +151,32 @@ def verify_inputs(args):
     if first is None or not {"context", "input", "answers", "all_classes"} <= first.keys():
         raise ValueError(f"Invalid LongBench task file: {source}")
     official_root(args.longbench_code)
-    log.info("INPUT_READY model=%s task=%s ratios=%s max_context=%d",
+    log.info("INPUT_READY model=%s method=%s task=%s ratios=%s max_context=%d",
              model_path or f"{MODEL_REPO} (download on run)",
-             args.task, ",".join(names), args.max_context)
+             args.method, args.task, ",".join(names), args.max_context)
     return names
+
+
+def compressor_factory(args):
+    if args.method == "snapkv":
+        return lambda model, ratio: SnapKVQwen(
+            model, ratio, args.window, args.snapkv_kernel)
+    return lambda model, ratio: AttentionRankQwen(
+        model, ratio, args.window, args.kernel)
+
+
+def output_name(args):
+    if args.method == "snapkv":
+        return f"qwen2_5_3b_snapkv_{args.task}"
+    return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
+
+
+def config_for(args):
+    config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    if args.method == "attention_rank":
+        config.pop("method", None)
+        config.pop("snapkv_kernel", None)
+    return config
 
 
 def load_model(model_path: str):
@@ -173,7 +201,7 @@ def load_model(model_path: str):
 def main():
     args = parse_args()
     if args.output_dir is None:
-        args.output_dir = f"/kaggle/working/qwen2_5_3b_attention_rank_no_pool_{args.task}"
+        args.output_dir = f"/kaggle/working/{output_name(args)}"
     root = Path(args.output_dir).expanduser().resolve()
     configure_logging(None if args.verify_only else root / "run.log")
     names = verify_inputs(args)
@@ -186,7 +214,7 @@ def main():
     args.model_path = ensure_model_path(args.model_path)
     verify_inputs(args)
     root.mkdir(parents=True, exist_ok=True)
-    run_config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    run_config = config_for(args)
     config_path = root / "run_config.json"
     if config_path.exists() and json.loads(config_path.read_text()) != run_config:
         raise RuntimeError(f"Run configuration differs from {config_path}; use a new output directory")
@@ -196,7 +224,8 @@ def main():
     args.tasks = [args.task]
     report = root / "baseline_check.json"
     if not report.exists() or json.loads(report.read_text()).get("matched") is not True:
-        check_full_baseline(args, root, model, tokenizer)
+        check_full_baseline(args, root, model, tokenizer,
+                            compressor_factory=compressor_factory(args))
     for step, (ratio, name) in enumerate(zip(args.ratios, names), start=1):
         log.info("CONDITION_START name=%s step=%d/%d", name, step, len(names))
         condition = argparse.Namespace(**vars(args))
@@ -204,8 +233,7 @@ def main():
         condition.ratio = ratio
         condition.output_dir = str(root / name)
         run_condition(condition, model=model, tokenizer=tokenizer,
-                      compressor_factory=lambda m, r: AttentionRankQwen(
-                          m, r, args.window, args.kernel))
+                      compressor_factory=compressor_factory(args))
         score_condition(args.longbench_code, condition.output_dir, args.tasks)
         write_summary(root, names, args.tasks)
         try:

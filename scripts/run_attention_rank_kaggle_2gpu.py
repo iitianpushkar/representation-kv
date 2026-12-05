@@ -18,13 +18,15 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 
-from representation_kv.attention_rank_qwen import AttentionRankQwen
 from representation_kv.chunked_attention import CHUNK_SIZE_ENV
 from representation_kv.longbench import records
 from representation_kv.progress import configure_logging, log
 from plot_results import plot_summary
 from run_attention_rank_curve import check_full_baseline
-from run_attention_rank_kaggle import ensure_model_path, load_model, make_parser, verify_inputs
+from run_attention_rank_kaggle import (
+    compressor_factory, config_for, ensure_model_path, load_model,
+    make_parser, output_name, verify_inputs,
+)
 from run_curve import ratio_name, write_summary
 from run_longbench import run_condition
 from score_longbench import score_condition
@@ -32,12 +34,8 @@ from score_longbench import score_condition
 
 def result_root(args) -> Path:
     if args.output_dir is None:
-        args.output_dir = f"/kaggle/working/qwen2_5_3b_attention_rank_no_pool_{args.task}"
+        args.output_dir = f"/kaggle/working/{output_name(args)}"
     return Path(args.output_dir).expanduser().resolve()
-
-
-def config_for(args) -> dict:
-    return {key: value for key, value in vars(args).items() if key != "verify_only"}
 
 
 def check_config(args, root: Path) -> Path:
@@ -88,6 +86,8 @@ def child_main(internal):
         raise ValueError("Internal phase requires --config-file")
     config_file = Path(internal.config_file).resolve()
     args = argparse.Namespace(**json.loads(config_file.read_text()))
+    args.method = getattr(args, "method", "attention_rank")
+    args.snapkv_kernel = getattr(args, "snapkv_kernel", 5)
     os.environ[CHUNK_SIZE_ENV] = str(args.prefill_chunk_size)
     root = result_root(args)
     args.tasks = [args.task]
@@ -96,7 +96,8 @@ def child_main(internal):
     if internal.internal_phase == "baseline":
         configure_logging(root / "baseline.log")
         model, tokenizer = load_model(args.model_path)
-        check_full_baseline(args, root, model, tokenizer)
+        check_full_baseline(args, root, model, tokenizer,
+                            compressor_factory=compressor_factory(args))
         return
 
     index = internal.worker_index
@@ -122,8 +123,7 @@ def child_main(internal):
         condition.output_dir = str(root / name)
         log.info("CONDITION_START worker=%d name=%s", index, name)
         run_condition(condition, model=model, tokenizer=tokenizer,
-                      compressor_factory=lambda m, r: AttentionRankQwen(
-                          m, r, args.window, args.kernel))
+                      compressor_factory=compressor_factory(args))
         score_condition(args.longbench_code, condition.output_dir, args.tasks)
         log.info("CONDITION_DONE worker=%d name=%s", index, name)
     log.info("WORKER_DONE index=%d", index)

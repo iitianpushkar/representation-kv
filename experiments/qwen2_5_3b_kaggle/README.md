@@ -1,5 +1,34 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## SnapKV comparison on the same HotpotQA setup
+
+Import [`snapkv_2gpu_kaggle.ipynb`](snapkv_2gpu_kaggle.ipynb) after attaching
+an updated copy of this repository as a Kaggle Dataset. Select GPU T4 ×2 and
+enable Internet. The notebook uses the same Qwen2.5-3B-Instruct checkpoint,
+200 staged HotpotQA records, 32,768-token context, 32-token answer limit,
+128-query prefill chunks, greedy decoding, two-GPU ratio split, scoring, and
+requested ratios as the attention-rank notebook. It downloads the model on
+the first actual run and writes to a separate SnapKV output directory.
+
+The SnapKV baseline selects historical prompt K/V independently per layer and
+KV head. It uses the last 32 prompt queries, causal attention votes, and the
+official implementation's average pooling with kernel 5. The most recent 32
+tokens remain in each layer. During decoding, generated K/V is appended, as
+in the existing prefill-only experiment. For GQA, votes from query heads that
+share a KV head are averaged before that KV head's Top-K selection. Its first
+layer is compressed, unlike the cross-layer method, so compare the measured
+`global_retention_prefill` or `kv_mib_prefill` in each curve summary rather
+than matching rows by their `rXXX` names alone.
+
+Run the same launcher without the notebook if desired:
+
+```bash
+python3 -u scripts/run_attention_rank_kaggle_2gpu.py \
+  --method snapkv --task hotpotqa --max-context 32768 \
+  --prefill-chunk-size 128 \
+  --output-dir /kaggle/working/qwen3b_hotpotqa_snapkv_2gpu_ctx32768_chunk128
+```
+
 This runs the same **prefill-only, no-pooling, cross-layer Top-K** method as the
 7B experiment, using [Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct)
 and one LongBench v1 task.

@@ -49,7 +49,8 @@ def parse_args():
     return make_parser().parse_args()
 
 
-def check_full_baseline(args, root: Path, model, tokenizer):
+def check_full_baseline(args, root: Path, model, tokenizer,
+                        compressor_factory=None):
     task = args.tasks[0]
     _, maximums = task_configs(args.longbench_code)
     index, item = next(records(args.data_dir, task))
@@ -63,7 +64,8 @@ def check_full_baseline(args, root: Path, model, tokenizer):
     log.info("BASELINE_START task=%s index=%d prompt_tokens=%d compare_tokens=%d",
              task, index, ids.shape[1], steps)
     full = generate_full(model, ids, steps, tokenizer.eos_token_id)
-    candidate = AttentionRankQwen(model, 1.0, args.window, args.kernel).generate(
+    candidate = (compressor_factory(model, 1.0) if compressor_factory
+                 else AttentionRankQwen(model, 1.0, args.window, args.kernel)).generate(
         ids, steps, tokenizer.eos_token_id)
     matched = full.token_ids == candidate.token_ids
     report = {
