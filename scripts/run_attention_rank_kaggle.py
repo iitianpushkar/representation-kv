@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -21,6 +22,9 @@ import torch
 from transformers import AutoTokenizer, Qwen2ForCausalLM
 
 from representation_kv.attention_rank_qwen import AttentionRankQwen
+from representation_kv.chunked_attention import (
+    CHUNK_SIZE_ENV, prefill_chunk_size, register_qwen_chunked_attention,
+)
 from representation_kv.longbench import DEFAULT_TASKS, official_root, task_configs
 from representation_kv.progress import configure_logging, log
 from plot_results import plot_summary
@@ -50,6 +54,8 @@ def make_parser():
                         help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--max-context", type=int, default=8192,
                         help="Model context including reserved generation tokens")
+    parser.add_argument("--prefill-chunk-size", type=int, default=128,
+                        help="Query block size for memory-bounded prefill attention")
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None,
                         help="First N examples for a smoke run")
@@ -109,6 +115,8 @@ def verify_inputs(args):
         raise ValueError("--limit must be positive")
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
         raise ValueError("--max-new-tokens must be positive")
+    if args.prefill_chunk_size < 1:
+        raise ValueError("--prefill-chunk-size must be positive")
 
     model_path = Path(args.model_path).expanduser().resolve() if args.model_path else None
     max_position_embeddings = 32768
@@ -144,13 +152,17 @@ def verify_inputs(args):
 
 
 def load_model(model_path: str):
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    dtype = (torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8
+             and torch.cuda.is_bf16_supported() else torch.float16)
     log.info("MODEL_LOAD_START path=%s dtype=%s", model_path, dtype)
     start = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    attention_backend = register_qwen_chunked_attention()
+    log.info("ATTENTION_BACKEND name=%s prefill_chunk_size=%d",
+             attention_backend, prefill_chunk_size())
     model = Qwen2ForCausalLM.from_pretrained(
         model_path, local_files_only=True, dtype=dtype,
-        attn_implementation="sdpa",
+        attn_implementation=attention_backend,
     ).to(torch.device("cuda:0")).eval()
     if model.config.model_type != "qwen2" or model.config.num_hidden_layers != 36:
         raise ValueError("Expected Qwen2.5-3B-Instruct")
@@ -170,6 +182,7 @@ def main():
         return
     if not torch.cuda.is_available():
         raise RuntimeError("Enable a Kaggle GPU accelerator before running")
+    os.environ[CHUNK_SIZE_ENV] = str(args.prefill_chunk_size)
     args.model_path = ensure_model_path(args.model_path)
     verify_inputs(args)
     root.mkdir(parents=True, exist_ok=True)

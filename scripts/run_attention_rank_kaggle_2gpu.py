@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import torch
 
 from representation_kv.attention_rank_qwen import AttentionRankQwen
+from representation_kv.chunked_attention import CHUNK_SIZE_ENV
 from representation_kv.longbench import records
 from representation_kv.progress import configure_logging, log
 from plot_results import plot_summary
@@ -87,6 +88,7 @@ def child_main(internal):
         raise ValueError("Internal phase requires --config-file")
     config_file = Path(internal.config_file).resolve()
     args = argparse.Namespace(**json.loads(config_file.read_text()))
+    os.environ[CHUNK_SIZE_ENV] = str(args.prefill_chunk_size)
     root = result_root(args)
     args.tasks = [args.task]
     if torch.cuda.device_count() != 1:

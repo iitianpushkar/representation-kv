@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb, repeat_kv
 
 from .attention_rank import AttentionRankCache
+from .chunked_attention import chunked_sdpa, prefill_chunk_size
 from .qwen import CompressedQwen
 
 
@@ -42,9 +42,10 @@ class AttentionRankQwen(CompressedQwen):
             all_value = torch.cat((old.values, value), dim=2)
             causal = False
         groups = module.num_key_value_groups
-        output = F.scaled_dot_product_attention(
+        output = chunked_sdpa(
             query, repeat_kv(all_key, groups), repeat_kv(all_value, groups),
-            is_causal=causal, dropout_p=0.0, scale=module.scaling,
+            is_causal=causal, scale=module.scaling,
+            chunk_size=prefill_chunk_size(),
         )
         output = module.o_proj(output.transpose(1, 2).reshape(1, sequence_length, -1))
         if self.phase == "prefill":

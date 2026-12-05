@@ -24,6 +24,10 @@ smoke test, and launches the full HotpotQA curve on both T4s at the model's
 the 200 staged HotpotQA prompts exceeds the 32,736-token prompt limit; the
 longest prompt is 17,684 tokens. The smoke test includes a 17,322-token
 prompt to check whether the selected T4 environment can handle long prefill.
+The Kaggle runners split prefill attention into 128-query blocks while each
+query still attends to its full causal history. This bounds the temporary
+attention workspace that exhausted GPU memory in the unblocked 11,787-token
+baseline. The notebook uses new output directories for this revised run.
 Attach the updated repository Dataset, enable Internet, and select GPU T4 ×2
 before running all cells.
 
