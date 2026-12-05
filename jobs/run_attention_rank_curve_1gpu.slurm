@@ -14,4 +14,4 @@ set -euo pipefail
 cd /project/rrg-basu/tirth/napoleon/representation-kv/
 source /home/tirth/tyrion/bin/activate
 
-python -u scripts/run_attention_rank_curve.py "$@"
+python -u scripts/run_attention_rank_shared.py "$@"

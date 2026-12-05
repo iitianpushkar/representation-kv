@@ -78,10 +78,19 @@ class AttentionRankCache(RetainedCache):
         self, layer: int, query: torch.Tensor, key: torch.Tensor,
         value: torch.Tensor, scale: float, groups: int,
     ) -> None:
-        length = key.shape[2]
-        prefix = max(length - self.window, 0)
         percentiles = attention_percentiles(
             query, key, self.window, self.kernel, scale, groups)
+        self.store_prefill_percentiles(layer, percentiles, key, value)
+
+    def store_prefill_percentiles(
+        self, layer: int, percentiles: torch.Tensor,
+        key: torch.Tensor, value: torch.Tensor,
+    ) -> None:
+        """Build this layer's cache from scores shared across ratio conditions."""
+        length = key.shape[2]
+        prefix = max(length - self.window, 0)
+        if percentiles.shape != (prefix,):
+            raise ValueError("One percentile is required per historical token")
         if layer == 0:
             self.reference_percentile = percentiles.clone()
             self.reference_layer = torch.zeros(
@@ -114,9 +123,12 @@ class AttentionRankCache(RetainedCache):
         self.delta_trace.append(delta_row.cpu())
         self.prefill_selected.append(selected.cpu())
         self.prefill_reference_layers.append(prior.cpu())
+        # A complete, chronological selection can alias the shared prefill
+        # tensors: decode replaces (rather than mutates) the cache tensors.
+        full_selection = layer == 0 or self.ratio == 1.0 or prefix == 0
         self.layers[layer] = LayerKV(
-            key.index_select(2, indices).contiguous(),
-            value.index_select(2, indices).contiguous(),
+            key if full_selection else key.index_select(2, indices).contiguous(),
+            value if full_selection else value.index_select(2, indices).contiguous(),
             indices.to(torch.long),
             torch.empty(0, device=key.device),
         )

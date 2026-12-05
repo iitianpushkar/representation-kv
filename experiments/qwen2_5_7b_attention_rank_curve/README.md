@@ -38,14 +38,15 @@ From the repository root:
 ```bash
 source .venv/bin/activate
 python scripts/verify_attention_rank_small.py
-python scripts/run_attention_rank_curve.py --verify-only
+python scripts/verify_attention_rank_shared_small.py
+python scripts/run_attention_rank_shared.py --verify-only
 ```
 
 The preflight checks model and data paths without loading the GPU model or
 writing results. In an H100 allocation, run a separate smoke experiment:
 
 ```bash
-python -u scripts/run_attention_rank_curve.py \
+python -u scripts/run_attention_rank_shared.py \
   --output-dir results/qwen2_5_7b_attention_rank_smoke \
   --tasks hotpotqa --limit 2 --max-context 4096 --max-new-tokens 16
 ```
@@ -58,13 +59,20 @@ sbatch jobs/run_attention_rank_curve_1gpu.slurm
 
 This cluster-specific Slurm file requests one `3g.40gb` H100 MIG GPU, one
 task, four CPUs, 48 GiB host RAM, and 24 hours. It activates the cluster
-virtual environment and runs the same 7B curve directly, with the same
-default five tasks and eight ratios as the four-GPU job. There is no
-`prepare → workers → finalize` split on one GPU. Resume an interrupted run
-with the same command; completed examples are skipped. The runner rejects a
-changed run configuration in the same output directory. The older generic
-`jobs/run_attention_rank_curve.slurm` uses `.venv` and should be used only
-when that environment exists on the cluster.
+virtual environment and runs `scripts/run_attention_rank_shared.py` with the
+same five tasks and eight ratios as the four-GPU job. For each prompt, the
+runner performs one full-context prefill, computes attention percentiles once
+per layer, and builds each ratio's cache from those shared tensors. It decodes
+the ratios separately and writes each prediction and trace immediately. If a
+job stops midway through a prompt, resubmission repeats only that prompt's
+prefill and skips its completed ratios. Outputs and `run_config.json` remain
+compatible with the older ratio-by-ratio script when arguments are identical.
+The per-condition `prefill_seconds` includes the shared attention pass and
+that ratio's cache build. The prediction rows also record those parts as
+`shared_attention_prefill_seconds` and `cache_build_seconds`. Sum shared
+attention once per example, then add each ratio's cache build and decode time
+to estimate actual work; summing `prefill_seconds` across ratios repeats the
+shared portion.
 
 The default ratios are 100%, 70%, 50%, 30%, 20%, 10%, 5%, and 1%. The five
 default tasks are Qasper, HotpotQA, 2WikiMultihopQA, GovReport, and

@@ -32,6 +32,7 @@ class GenerationResult:
     layer_counts_prefill: list[int]
     layer_counts_final: list[int]
     peak_gpu_bytes: int | None
+    cache_build_seconds: float = 0.0
 
 
 def _sync(device: torch.device) -> None:
