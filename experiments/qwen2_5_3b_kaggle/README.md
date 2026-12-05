@@ -19,7 +19,11 @@ two-GPU launcher below uses both T4s independently.
 For a ready-to-import notebook, use
 [`attention_rank_2gpu_kaggle.ipynb`](attention_rank_2gpu_kaggle.ipynb).
 It installs dependencies, checks the attached Dataset, runs a two-example
-smoke test, and launches the full HotpotQA curve on both T4s at 4096 tokens.
+smoke test, and launches the full HotpotQA curve on both T4s at the model's
+32,768-token context limit. With 32 tokens reserved for generation, none of
+the 200 staged HotpotQA prompts exceeds the 32,736-token prompt limit; the
+longest prompt is 17,684 tokens. The smoke test includes a 17,322-token
+prompt to check whether the selected T4 environment can handle long prefill.
 Attach the updated repository Dataset, enable Internet, and select GPU T4 ×2
 before running all cells.
 
