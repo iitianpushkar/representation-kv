@@ -33,7 +33,7 @@ from score_longbench import score_condition
 DEFAULT_RATIOS = (1.0, 0.7, 0.5, 0.3, 0.2, 0.1, 0.05, 0.01)
 
 
-def parse_args():
+def make_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", required=True,
                         help="Local Qwen2.5-3B-Instruct checkpoint directory")
@@ -52,7 +52,11 @@ def parse_args():
     parser.add_argument("--limit", type=int, default=None,
                         help="First N examples for a smoke run")
     parser.add_argument("--verify-only", action="store_true")
-    return parser.parse_args()
+    return parser
+
+
+def parse_args():
+    return make_parser().parse_args()
 
 
 def verify_inputs(args):

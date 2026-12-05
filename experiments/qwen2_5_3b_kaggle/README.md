@@ -11,7 +11,8 @@ Generated K/V are retained. The default eight ratios remain 100%, 70%, 50%,
 The 3B checkpoint has 36 Qwen2 layers, whereas the cluster experiment checks
 for 28 layers. Use `scripts/run_attention_rank_kaggle.py` for this model.
 The runner chooses BF16 when the selected GPU supports it and FP16 otherwise.
-One GPU is used even if the Kaggle accelerator provides two.
+On a T4 it uses FP16. `run_attention_rank_kaggle.py` uses one GPU; the
+two-GPU launcher below uses both T4s independently.
 
 ## Kaggle notebook setup
 
@@ -82,6 +83,56 @@ Run the full 200-example HotpotQA task at the runner's eight default ratios:
 subprocess.run([sys.executable, runner, "--model-path", str(model_path),
                 "--task", "hotpotqa"], check=True)
 ```
+
+### Use both Kaggle T4 GPUs
+
+After updating the attached repository Dataset to include
+`scripts/run_attention_rank_kaggle_2gpu.py`, run the two-GPU launcher instead
+of the single-GPU full-run cell above. With the Dataset path supplied for this
+project:
+
+```python
+repo = Path("/kaggle/input/datasets/pushkarsingh2005/kv-cache")
+runner2 = str(repo / "scripts/run_attention_rank_kaggle_2gpu.py")
+assert Path(runner2).exists(), "Refresh the attached repo Dataset version"
+subprocess.run([sys.executable, runner2, "--model-path", str(model_path),
+                "--verify-only"], check=True)
+```
+
+First check the two-GPU path on two examples in a separate directory:
+
+```python
+subprocess.run([
+    sys.executable, runner2, "--model-path", str(model_path),
+    "--task", "hotpotqa", "--limit", "2", "--max-context", "4096",
+    "--max-new-tokens", "16", "--output-dir",
+    "/kaggle/working/qwen3b_hotpotqa_2gpu_smoke",
+], check=True)
+```
+
+Then run all 200 HotpotQA examples and eight ratios:
+
+```python
+subprocess.run([sys.executable, runner2, "--model-path", str(model_path),
+                "--task", "hotpotqa"], check=True)
+```
+
+The launcher runs the baseline check on T4 number 0, then starts two model
+processes with separate `CUDA_VISIBLE_DEVICES` settings. Worker 0 handles
+100%, 50%, 20%, and 5%; worker 1 handles 70%, 30%, 10%, and 1%. The workers
+load their models one at a time to limit CPU RAM peaks, but infer concurrently.
+Each owns different `rXXX/` directories. After both succeed, the launcher
+checks that every example is present and writes the combined summary and
+plots. Repeating the same command resumes completed examples. Worker logs and
+`parallel_plan.json` are written under the output root. The single- and
+two-GPU runners can resume each other's output with identical settings, but
+must not run simultaneously against the same directory.
+
+Each T4 must hold its own model and attention calculation. The default 8192
+token context may be too large for some T4 software configurations; start with
+the 4096-token smoke run. If the full run runs out of memory, retry with
+`--max-context 4096` and a new output directory. This changes prompt
+truncation and therefore the experiment condition.
 
 For a shorter first curve, add `"--ratios", "1", "0.5", "0.2", "0.1"` to that
 call and use a new `--output-dir`. Do not mix different ratios or context
