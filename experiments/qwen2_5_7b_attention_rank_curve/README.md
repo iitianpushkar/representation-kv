@@ -53,14 +53,18 @@ python -u scripts/run_attention_rank_curve.py \
 Submit the full run **from the repository root**:
 
 ```bash
-sbatch jobs/run_attention_rank_curve.slurm
+sbatch jobs/run_attention_rank_curve_1gpu.slurm
 ```
 
-The Slurm file requests one GPU, eight CPUs, 80 GiB system memory, and 48
-hours. Adjust resource directives to your Rorqual partition and account if
-needed. It activates `.venv` and launches the final Python runner. Resume an
-interrupted run with the same command; completed examples are skipped. The
-runner rejects a changed run configuration in the same output directory.
+This cluster-specific Slurm file requests one `3g.40gb` H100 MIG GPU, one
+task, four CPUs, 48 GiB host RAM, and 24 hours. It activates the cluster
+virtual environment and runs the same 7B curve directly, with the same
+default five tasks and eight ratios as the four-GPU job. There is no
+`prepare → workers → finalize` split on one GPU. Resume an interrupted run
+with the same command; completed examples are skipped. The runner rejects a
+changed run configuration in the same output directory. The older generic
+`jobs/run_attention_rank_curve.slurm` uses `.venv` and should be used only
+when that environment exists on the cluster.
 
 The default ratios are 100%, 70%, 50%, 30%, 20%, 10%, 5%, and 1%. The five
 default tasks are Qasper, HotpotQA, 2WikiMultihopQA, GovReport, and
