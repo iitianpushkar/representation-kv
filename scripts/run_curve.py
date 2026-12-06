@@ -141,6 +141,9 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
                     max(sum(float(example["decode_seconds"]) for example in examples), 1e-12)
                 ),
             }
+            for key in ("shared_attention_prefill_seconds", "cache_build_seconds"):
+                if all(key in example for example in examples):
+                    summary[key] = mean(key)
             if all(example.get("head_counts_prefill") is not None for example in examples):
                 for head in range(2):
                     summary[f"head{head}_retention_prefill"] = sum(
