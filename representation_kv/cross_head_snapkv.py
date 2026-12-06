@@ -84,8 +84,9 @@ def select_cross_head(
     candidates[chosen] = True
     candidates = candidates.view_as(scores)
     if candidate_multiplier == 1.0:
-        # Stage 1 + Stage 2 ablation: the cross-head mask itself fills the
-        # final budget, with no subsequent within-head Top-K pass.
+        # Direct cross-head selection fills the final budget, with no
+        # subsequent within-head Top-K pass. An optional cross-layer mask
+        # may already have restricted the input positions.
         assert int(candidates.sum()) == final_budget
         return candidates, candidates.clone(), percentiles
 

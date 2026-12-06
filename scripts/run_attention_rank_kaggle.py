@@ -53,6 +53,7 @@ def make_parser():
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--method", choices=("attention_rank", "snapkv",
                                              "snapkv_no_pool", "cross_head_snapkv",
+                                             "cross_head_only",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
@@ -177,12 +178,13 @@ def compressor_factory(args):
             model, ratio, args.window, args.snapkv_kernel)
     if args.method == "snapkv_no_pool":
         return lambda model, ratio: SnapKVQwen(model, ratio, args.window, 1)
-    if args.method in ("cross_head_snapkv", "cross_layer_cross_head",
+    if args.method in ("cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
                        "cross_layer_stage2_only"):
         return lambda model, ratio: CrossHeadSnapKVQwen(
             model, ratio, args.window, args.cross_head_low,
             args.cross_head_high, args.cross_head_closeness,
-            args.cross_head_candidate_multiplier)
+            1.0 if args.method in ("cross_head_only", "cross_layer_stage2_only")
+            else args.cross_head_candidate_multiplier)
     if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
         return lambda model, ratio: SnapKVQwen(
             model, ratio, args.window, args.snapkv_kernel)
@@ -197,6 +199,8 @@ def output_name(args):
         return f"qwen2_5_3b_snapkv_no_pool_{args.task}"
     if args.method == "cross_head_snapkv":
         return f"qwen2_5_3b_cross_head_snapkv_{args.task}"
+    if args.method == "cross_head_only":
+        return f"qwen2_5_3b_cross_head_only_{args.task}"
     if args.method == "cross_layer_cross_head":
         return f"qwen2_5_3b_cross_layer70_cross_head_{args.task}"
     if args.method == "cross_layer_stage2_only":
@@ -218,15 +222,17 @@ def config_for(args):
                                     "cross_layer_pooled_stage3"]
         config["prefills_per_example"] = 1
         config["stage1_passes_per_example"] = 1
-    if args.method in ("cross_layer_stage2_only", "cross_layer_ablation_pair"):
+    if args.method in ("cross_head_only", "cross_layer_stage2_only",
+                       "cross_layer_ablation_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
     if args.method == "attention_rank":
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
-    if args.method in ("snapkv_no_pool", "cross_head_snapkv",
+    if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
-    if args.method not in ("cross_head_snapkv", "cross_layer_cross_head",
+    if args.method not in ("cross_head_snapkv", "cross_head_only",
+                           "cross_layer_cross_head",
                            "cross_layer_stage2_only", "cross_layer_ablation_pair"):
         for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
                      "cross_head_candidate_multiplier"):

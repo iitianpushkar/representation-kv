@@ -1,5 +1,15 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Direct cross-head selection
+
+Import [`cross_head_only_2gpu_kaggle.ipynb`](cross_head_only_2gpu_kaggle.ipynb)
+to run only the direct cross-head method at 10%, 5%, and 1% final historical
+KV budgets on 200 HotpotQA examples. It scores both KV heads at every prompt
+position, compares their percentile ranks, and fills the final combined
+head-token budget in one selection pass. It has no cross-layer mask, pooling,
+or subsequent within-head pass. One prefill per example serves all three
+ratios; layer 0 follows the same cross-head selection as other layers.
+
 ## Two cross-layer ablations
 
 Import [`cross_layer70_two_stage_ablations_2gpu_kaggle.ipynb`](cross_layer70_two_stage_ablations_2gpu_kaggle.ipynb)

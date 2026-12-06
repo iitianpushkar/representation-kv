@@ -36,6 +36,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  high: float = 0.70, closeness: float = 0.15,
                  candidate_multiplier: float = 1.20):
         if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
+                          "cross_head_only",
                           "cross_layer_cross_head", "cross_layer_stage2_only",
                           "cross_layer_pooled_stage3"):
             raise ValueError(f"Unsupported shared-prefill method: {method}")
@@ -71,7 +72,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                    attention_mask, past_key_values=None, cache_position=None,
                    **kwargs):
         if self.phase == "decode" and self.method in (
-                "cross_head_snapkv", "cross_layer_cross_head",
+                "cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
                 "cross_layer_stage2_only"):
             return CrossHeadSnapKVQwen._attention(
                 self, module, hidden_states, position_embeddings, attention_mask,
@@ -152,12 +153,12 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                      max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
-        if self.method in ("cross_head_snapkv", "cross_layer_cross_head",
+        if self.method in ("cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
                            "cross_layer_stage2_only"):
             cache = CrossHeadSnapKVCache(
                 len(snapshot.keys), ratio, self.window,
                 self.low, self.high, self.closeness,
-                1.0 if self.method == "cross_layer_stage2_only"
+                1.0 if self.method in ("cross_head_only", "cross_layer_stage2_only")
                 else self.candidate_multiplier)
         else:
             cache = SnapKVCache(len(snapshot.keys), ratio,
