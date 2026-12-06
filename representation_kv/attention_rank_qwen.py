@@ -10,6 +10,7 @@ from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb, repea
 
 from .attention_rank import AttentionRankCache, attention_percentiles
 from .chunked_attention import chunked_sdpa, prefill_chunk_size
+from .pyramid_budget import pyramid_historical_counts
 from .qwen import CompressedQwen, GenerationResult, _sync
 
 
@@ -78,8 +79,11 @@ class SharedPrefillAttentionRankQwen(AttentionRankQwen):
     """One exact prompt prefill, followed by independent ratio decodes."""
 
     def __init__(self, model: torch.nn.Module, window: int = 32,
-                 kernel: int = 1):
+                 kernel: int = 1, pyramid_beta: float | None = None):
         super().__init__(model, 1.0, window, kernel)
+        if pyramid_beta is not None and pyramid_beta < 1:
+            raise ValueError("Pyramid beta must be at least one")
+        self.pyramid_beta = pyramid_beta
         self._keys: list[torch.Tensor] = []
         self._values: list[torch.Tensor] = []
         self._percentiles: list[torch.Tensor] = []
@@ -133,8 +137,13 @@ class SharedPrefillAttentionRankQwen(AttentionRankQwen):
                      max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
+        layer_counts = (pyramid_historical_counts(
+            max(snapshot.prompt_tokens - self.cache.window, 0),
+            len(snapshot.keys), ratio, self.pyramid_beta)
+            if self.pyramid_beta is not None else None)
         cache = AttentionRankCache(len(snapshot.keys), ratio,
-                                   self.cache.window, self.cache.kernel)
+                                   self.cache.window, self.cache.kernel,
+                                   layer_counts=layer_counts)
         device = snapshot.first_token.device
         _sync(device)
         build_start = time.perf_counter()

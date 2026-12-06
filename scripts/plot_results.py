@@ -26,6 +26,11 @@ TASK_METRICS = {
     "gov_report": "ROUGE-L",
     "passage_retrieval_en": "Accuracy",
 }
+
+
+def condition_percent(name: str) -> float:
+    """Decode legacy whole-percent and new tenth-percent condition names."""
+    return int(name[1:]) / (10 if len(name) == 5 else 1)
 CHARTS = (
     ("quality_vs_retention.png", "global_retention_final", "longbench_score",
      "LongBench quality vs KV retention", "Measured global KV retention (%)", "LongBench score"),
@@ -95,7 +100,7 @@ def plot_summary(output_dir: str | Path) -> list[Path]:
         log.info("PLOT_WRITTEN path=%s", path)
     conditions = sorted(
         {row["condition"] for row in rows if row.get("longbench_score") is not None},
-        key=lambda name: int(name[1:]), reverse=True,
+        key=condition_percent, reverse=True,
     )
     tasks = [task for task in TASK_LABELS if any(
         row["task"] == task and row.get("longbench_score") is not None for row in rows
@@ -120,10 +125,10 @@ def plot_summary(output_dir: str | Path) -> list[Path]:
                    label=f"{TASK_LABELS[task]} ({TASK_METRICS[task]})")
         ax.set(
             title="LongBench task metrics by requested KV retention",
-            xlabel="Retention in layers after Layer 1",
+            xlabel="Requested historical retention",
             ylabel="LongBench score (0–100)",
         )
-        ax.set_xticks(centers, [f"{int(name[1:])}%" for name in conditions])
+        ax.set_xticks(centers, [f"{condition_percent(name):g}%" for name in conditions])
         ax.set_xlim(-0.6, len(conditions) - 0.4)
         ax.set_ylim(0, 100)
         ax.grid(axis="y", alpha=0.25)

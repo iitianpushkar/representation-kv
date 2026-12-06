@@ -57,13 +57,16 @@ def make_parser():
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
-                                             "cross_layer_ablation_pair"),
+                                             "cross_layer_ablation_pair",
+                                             "cross_layer_pyramid"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--kernel", type=int, default=1,
                         help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--snapkv-kernel", type=int, default=5,
                         help="Odd-width average pooling kernel for SnapKV")
+    parser.add_argument("--pyramid-beta", type=float, default=4.0,
+                        help="PyramidKV arithmetic layer-budget slope")
     parser.add_argument("--cross-head-low", type=float, default=0.30)
     parser.add_argument("--cross-head-high", type=float, default=0.70)
     parser.add_argument("--cross-head-closeness", type=float, default=0.15)
@@ -124,7 +127,7 @@ def verify_inputs(args):
     if not names or args.ratios[0] != 1.0:
         raise ValueError("The first ratio must be 1.0 for the full-cache check")
     if len(names) != len(set(names)) or args.ratios != sorted(args.ratios, reverse=True):
-        raise ValueError("Ratios must be unique whole percentages in descending order")
+        raise ValueError("Ratios must be unique percentages in descending order")
     if (args.window < 1 or args.kernel < 1 or args.kernel % 2 != 1
             or args.snapkv_kernel < 1 or args.snapkv_kernel % 2 != 1):
         raise ValueError("Window must be positive and pooling kernels must be positive odd")
@@ -209,11 +212,15 @@ def output_name(args):
         return f"qwen2_5_3b_cross_layer70_pooled_stage3_{args.task}"
     if args.method == "cross_layer_ablation_pair":
         return f"qwen2_5_3b_cross_layer70_two_stage_ablations_{args.task}"
+    if args.method == "cross_layer_pyramid":
+        return f"qwen2_5_3b_cross_layer_pyramid_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
 
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    if args.method != "cross_layer_pyramid":
+        config.pop("pyramid_beta", None)
     if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
                        "cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
         config["cross_layer_stage1_retention"] = 0.70
@@ -222,6 +229,10 @@ def config_for(args):
                                     "cross_layer_pooled_stage3"]
         config["prefills_per_example"] = 1
         config["stage1_passes_per_example"] = 1
+    if args.method == "cross_layer_pyramid":
+        config["pyramid_budget_scope"] = "historical_prefix_layers_1_to_35"
+        config["layer_zero"] = "full"
+        config["observation_window"] = "protected_per_layer"
     if args.method in ("cross_head_only", "cross_layer_stage2_only",
                        "cross_layer_ablation_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
@@ -230,6 +241,8 @@ def config_for(args):
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
+        config.pop("snapkv_kernel", None)
+    if args.method == "cross_layer_pyramid":
         config.pop("snapkv_kernel", None)
     if args.method not in ("cross_head_snapkv", "cross_head_only",
                            "cross_layer_cross_head",

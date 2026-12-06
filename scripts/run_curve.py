@@ -26,9 +26,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def ratio_name(ratio: float) -> str:
     percent = round(ratio * 100)
-    if abs(ratio * 100 - percent) > 1e-8 or not 1 <= percent <= 100:
-        raise ValueError("Ratios must be whole percentages from 1 to 100")
-    return f"r{percent:03d}"
+    if abs(ratio * 100 - percent) <= 1e-8 and 1 <= percent <= 100:
+        return f"r{percent:03d}"
+    tenths = round(ratio * 1000)
+    if abs(ratio * 1000 - tenths) <= 1e-8 and 1 <= tenths <= 9:
+        return f"r000{tenths}"
+    raise ValueError("Ratios must be whole or tenth percentages from 0.1 to 100")
+
+
+def ratio_from_name(name: str) -> float:
+    return int(name[1:]) / (1000 if len(name) == 5 else 100)
 
 
 def parse_args():
@@ -122,7 +129,7 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
                     })
             summary = {
                 "condition": name,
-                "requested_later_layer_retention": int(name[1:]) / 100,
+                "requested_later_layer_retention": ratio_from_name(name),
                 "task": task,
                 "examples": len(examples),
                 "truncated_examples": sum(bool(row.get("removed_prompt_tokens", 0))

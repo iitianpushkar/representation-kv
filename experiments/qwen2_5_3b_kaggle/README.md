@@ -1,5 +1,19 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Cross-layer Stage 1 with PyramidKV budgets
+
+Import [`cross_layer_pyramid_only_2gpu_kaggle.ipynb`](cross_layer_pyramid_only_2gpu_kaggle.ipynb)
+to run only cross-layer attention-rank selection with arithmetic PyramidKV
+budgets at 10%, 5%, 1%, 0.5%, and 0.1% average historical retention per
+compressed layer. Layer 0 remains full; layers 1–35 share the requested
+historical budget in a descending schedule with beta 4. The final 32 prompt
+tokens remain protected in every layer. The method preserves the existing
+cross-layer percentile-change ranking and has no later selection stage.
+One prefill per example serves all five ratios. Actual global retention is
+higher than the requested per-layer average because of the full layer 0 and
+protected window. Output conditions are `r010`, `r005`, `r001`, `r0005`, and
+`r0001` under `/kaggle/working/cross_layer_pyramid_beta4_10_5_1_0p5_0p1/`.
+
 ## Direct cross-head selection
 
 Import [`cross_head_only_2gpu_kaggle.ipynb`](cross_head_only_2gpu_kaggle.ipynb)

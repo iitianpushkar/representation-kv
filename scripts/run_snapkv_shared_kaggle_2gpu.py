@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import torch
 
 from representation_kv.chunked_attention import CHUNK_SIZE_ENV
+from representation_kv.attention_rank_qwen import SharedPrefillAttentionRankQwen
 from representation_kv.longbench import encode_prompt, records, task_configs
 from representation_kv.progress import configure_logging, log
 from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
@@ -34,9 +35,11 @@ from score_longbench import score_condition
 
 
 RATIOS = (0.10, 0.05, 0.01)
+PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "cross_layer_cross_head", "cross_layer_stage2_only",
-           "cross_layer_pooled_stage3", "cross_layer_ablation_pair")
+           "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
+           "cross_layer_pyramid")
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 
 
@@ -46,9 +49,15 @@ def parse_args():
     return parser.parse_args()
 
 
+def ratios_for(args):
+    return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
+
+
 def verify_shared_args(args):
-    if args.method not in METHODS or tuple(args.ratios) != RATIOS:
-        raise ValueError("This shared-prefill run supports exactly 10%, 5%, and 1%")
+    if args.method not in METHODS or tuple(args.ratios) != ratios_for(args):
+        raise ValueError(f"This method requires ratios {ratios_for(args)}")
+    if args.method == "cross_layer_pyramid" and (args.kernel != 1 or args.pyramid_beta < 1):
+        raise ValueError("The pyramid experiment requires no pooling and beta >= 1")
     if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair") \
             and args.snapkv_kernel != 5:
         raise ValueError("The pooled Stage 3 experiment uses kernel size 5")
@@ -71,6 +80,7 @@ def read_config(path):
     args.cross_head_closeness = getattr(args, "cross_head_closeness", 0.15)
     args.cross_head_candidate_multiplier = getattr(
         args, "cross_head_candidate_multiplier", 1.20)
+    args.pyramid_beta = getattr(args, "pyramid_beta", 4.0)
     return args
 
 
@@ -116,17 +126,19 @@ def run_worker(args, root, worker):
         decoders = dict(zip(PAIRED_LABELS, (stage2, pooled)))
         prefiller = pooled
     else:
-        prefiller = SharedPrefillSnapKVQwen(
-            model, args.method, args.window, args.snapkv_kernel,
-            args.cross_head_low, args.cross_head_high,
-            args.cross_head_closeness, args.cross_head_candidate_multiplier)
+        prefiller = (SharedPrefillAttentionRankQwen(
+            model, args.window, args.kernel, args.pyramid_beta)
+            if args.method == "cross_layer_pyramid" else SharedPrefillSnapKVQwen(
+                model, args.method, args.window, args.snapkv_kernel,
+                args.cross_head_low, args.cross_head_high,
+                args.cross_head_closeness, args.cross_head_candidate_multiplier))
         decoders = {None: prefiller}
     prompts, maximums = task_configs(args.longbench_code)
     max_new = args.max_new_tokens or maximums[args.task]
     max_prompt = min(args.max_context, model.config.max_position_embeddings) - max_new
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
-    names = [ratio_name(ratio) for ratio in RATIOS]
+    names = [ratio_name(ratio) for ratio in ratios_for(args)]
     prefills = 0
     for index, item in records(args.data_dir, args.task):
         if index >= total:
@@ -135,7 +147,7 @@ def run_worker(args, root, worker):
             continue
         pending = [
             (label, ratio, name)
-            for label in decoders for ratio, name in zip(RATIOS, names)
+            for label in decoders for ratio, name in zip(ratios_for(args), names)
             if not all(path.exists() for path in example_paths(
                 root / label if label else root, name, args.task, index))
         ]
@@ -186,7 +198,7 @@ def run_worker(args, root, worker):
 def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
-    names = [ratio_name(ratio) for ratio in RATIOS]
+    names = [ratio_name(ratio) for ratio in ratios_for(args)]
     labels = PAIRED_LABELS if args.method == "cross_layer_ablation_pair" else (None,)
     for label in labels:
         method_root = root / label if label else root
@@ -240,7 +252,7 @@ def main():
     configure_logging(None if args.verify_only else root / "run.log")
     verify_shared_args(args)
     if args.verify_only:
-        log.info("VERIFY_ONLY_DONE method=%s ratios=%s", args.method, RATIOS)
+        log.info("VERIFY_ONLY_DONE method=%s ratios=%s", args.method, ratios_for(args))
         return
     if torch.cuda.device_count() != 2:
         raise RuntimeError("Select Kaggle GPU T4 ×2")
@@ -260,7 +272,7 @@ def main():
         config_path.write_text(json.dumps(config, indent=2) + "\n")
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
-        "ratios_per_example": [ratio_name(ratio) for ratio in RATIOS],
+        "ratios_per_example": [ratio_name(ratio) for ratio in ratios_for(args)],
         "methods_per_example": list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
                                else [args.method],
         "prefills_per_example": 1,

@@ -54,12 +54,16 @@ class AttentionRankCache(RetainedCache):
     """Top-K prefix by percentile change from each token's last kept layer."""
 
     def __init__(self, layers: int, ratio: float, window: int = 32,
-                 kernel: int = 1):
+                 kernel: int = 1, layer_counts: list[int] | None = None):
         super().__init__(layers, ratio)
         if window < 1 or kernel < 1 or kernel % 2 != 1:
             raise ValueError("window must be positive and kernel must be positive odd")
         self.window = window
         self.kernel = kernel
+        if layer_counts is not None and (len(layer_counts) != layers or
+                                          any(count < 0 for count in layer_counts)):
+            raise ValueError("Expected one nonnegative budget per layer")
+        self.layer_counts = layer_counts
         self.reference_percentile: torch.Tensor | None = None
         self.percentile_trace: list[torch.Tensor] = []
         self.delta_trace: list[torch.Tensor] = []
@@ -104,7 +108,10 @@ class AttentionRankCache(RetainedCache):
             delta = percentiles - self.reference_percentile
             prior = torch.full((length,), -1, dtype=torch.int16, device=key.device)
             prior[:prefix] = self.reference_layer
-            count = math.ceil(self.ratio * prefix)
+            count = (self.layer_counts[layer] if self.layer_counts is not None
+                     else math.ceil(self.ratio * prefix))
+            if count > prefix:
+                raise ValueError("Layer budget exceeds historical prefix")
             # Stable sorting makes equal deltas choose the earlier position.
             selected_prefix = torch.argsort(delta, descending=True,
                                             stable=True)[:count].sort().values
@@ -125,7 +132,7 @@ class AttentionRankCache(RetainedCache):
         self.prefill_reference_layers.append(prior.cpu())
         # A complete, chronological selection can alias the shared prefill
         # tensors: decode replaces (rather than mutates) the cache tensors.
-        full_selection = layer == 0 or self.ratio == 1.0 or prefix == 0
+        full_selection = indices.numel() == length
         self.layers[layer] = LayerKV(
             key if full_selection else key.index_select(2, indices).contiguous(),
             value if full_selection else value.index_select(2, indices).contiguous(),
