@@ -33,12 +33,13 @@ from score_longbench import score_condition
 
 
 RATIOS = (0.10, 0.05, 0.01)
-METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv")
+METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
+           "cross_layer_cross_head")
 
 
 def parse_args():
     parser = make_parser()
-    parser.set_defaults(ratios=list(RATIOS), method="cross_head_snapkv")
+    parser.set_defaults(ratios=list(RATIOS), method="cross_layer_cross_head")
     return parser.parse_args()
 
 

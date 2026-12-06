@@ -177,6 +177,8 @@ def main():
         return
 
     args = make_parser().parse_args()
+    if args.method == "cross_layer_cross_head":
+        raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for the hybrid method")
     root = result_root(args)
     configure_logging(None if args.verify_only else root / "run.log")
     names = verify_inputs(args)

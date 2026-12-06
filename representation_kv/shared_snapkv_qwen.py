@@ -9,6 +9,7 @@ import torch
 
 from .cross_head_snapkv import CrossHeadSnapKVCache
 from .cross_head_snapkv_qwen import CrossHeadSnapKVQwen
+from .cross_layer_stage1 import cross_layer_stage1
 from .qwen import GenerationResult, _sync
 from .snapkv import SnapKVCache, snapkv_scores
 from .snapkv_qwen import SnapKVQwen
@@ -22,6 +23,8 @@ class SnapKVPrefill:
     first_token: torch.Tensor
     prompt_tokens: int
     seconds: float
+    stage1_masks: list[torch.Tensor] | None = None
+    stage1_seconds: float = 0.0
 
 
 class SharedPrefillSnapKVQwen(SnapKVQwen):
@@ -31,7 +34,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  snapkv_kernel: int = 5, low: float = 0.30,
                  high: float = 0.70, closeness: float = 0.15,
                  candidate_multiplier: float = 1.20):
-        if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv"):
+        if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
+                          "cross_layer_cross_head"):
             raise ValueError(f"Unsupported shared-prefill method: {method}")
         kernel = snapkv_kernel if method == "snapkv" else 1
         super().__init__(model, 1.0, window, kernel)
@@ -57,7 +61,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
     def _attention(self, module, hidden_states, position_embeddings,
                    attention_mask, past_key_values=None, cache_position=None,
                    **kwargs):
-        if self.phase == "decode" and self.method == "cross_head_snapkv":
+        if self.phase == "decode" and self.method in (
+                "cross_head_snapkv", "cross_layer_cross_head"):
             return CrossHeadSnapKVQwen._attention(
                 self, module, hidden_states, position_embeddings, attention_mask,
                 past_key_values=past_key_values, cache_position=cache_position,
@@ -89,10 +94,19 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
             seconds = time.perf_counter() - start
         if len(self._keys) != self.model.config.num_hidden_layers:
             raise RuntimeError("Prefill did not capture every transformer layer")
+        stage1_masks = None
+        stage1_seconds = 0.0
+        if self.method == "cross_layer_cross_head":
+            _sync(device)
+            stage1_start = time.perf_counter()
+            stage1_masks, _, _ = cross_layer_stage1(self._scores, ratio=0.70)
+            _sync(device)
+            stage1_seconds = time.perf_counter() - stage1_start
         snapshot = SnapKVPrefill(
             self._keys, self._values, self._scores,
             output.logits[:, -1].argmax(dim=-1, keepdim=True),
-            input_ids.shape[1], seconds,
+            input_ids.shape[1], seconds + stage1_seconds,
+            stage1_masks, stage1_seconds,
         )
         self._keys, self._values, self._scores = [], [], []
         return snapshot
@@ -102,7 +116,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                      max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
-        if self.method == "cross_head_snapkv":
+        if self.method in ("cross_head_snapkv", "cross_layer_cross_head"):
             cache = CrossHeadSnapKVCache(
                 len(snapshot.keys), ratio, self.window,
                 self.low, self.high, self.closeness, self.candidate_multiplier)
@@ -115,7 +129,12 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         cache.start_prefill(snapshot.prompt_tokens)
         for layer, (key, value, scores) in enumerate(zip(
                 snapshot.keys, snapshot.values, snapshot.scores)):
-            cache.store_prefill_scores(layer, scores, key, value)
+            if self.method == "cross_layer_cross_head":
+                assert snapshot.stage1_masks is not None
+                cache.store_prefill_scores(
+                    layer, scores, key, value, snapshot.stage1_masks[layer])
+            else:
+                cache.store_prefill_scores(layer, scores, key, value)
         cache.finish_token_pass()
         _sync(device)
         cache_build_seconds = time.perf_counter() - start

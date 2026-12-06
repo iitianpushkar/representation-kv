@@ -31,6 +31,7 @@ def select_cross_head(
     scores: torch.Tensor, ratio: float, *, low: float = 0.30,
     high: float = 0.70, closeness: float = 0.15,
     candidate_multiplier: float = 1.20,
+    final_budget_per_head: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return Stage 1 candidates, final per-head mask, and percentiles.
 
@@ -59,7 +60,11 @@ def select_cross_head(
                             as_tuple=False).flatten()
     eligible[winner[columns], columns] = True
 
-    final_budget = heads * math.ceil(ratio * length)
+    per_head_budget = (math.ceil(ratio * length) if final_budget_per_head is None
+                       else final_budget_per_head)
+    if not 0 <= per_head_budget <= length:
+        raise ValueError("Final budget exceeds the available candidate positions")
+    final_budget = heads * per_head_budget
     candidate_budget = min(heads * length,
                            max(final_budget, math.ceil(candidate_multiplier * final_budget)))
     # Give both-high, close pairs first access to the candidate pool. Medium
@@ -116,12 +121,14 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
         self.candidate_trace: list[torch.Tensor] = []
+        self.cross_layer_trace: list[torch.Tensor] = []
         self.score_trace: list[torch.Tensor] = []
         self.percentile_trace: list[torch.Tensor] = []
 
     def start_prefill(self, token_count: int) -> None:
         super().start_prefill(token_count)
         self.candidate_trace = []
+        self.cross_layer_trace = []
         self.score_trace = []
         self.percentile_trace = []
 
@@ -131,20 +138,36 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.store_prefill_scores(layer, scores, key, value)
 
     def store_prefill_scores(self, layer: int, scores: torch.Tensor,
-                             key: torch.Tensor, value: torch.Tensor) -> None:
+                             key: torch.Tensor, value: torch.Tensor,
+                             stage1_mask: torch.Tensor | None = None) -> None:
         length = key.shape[2]
         heads = key.shape[1]
         if heads != 2:
             raise ValueError("This experiment requires exactly two KV heads")
         observed = min(self.window, length)
-        if scores.shape != (heads, length - observed):
+        prefix = length - observed
+        if scores.shape != (heads, prefix):
             raise ValueError("Expected one prefill score per head and prefix token")
-        candidates, selected, percentiles = select_cross_head(
-            scores, self.ratio, low=self.low, high=self.high,
+        if stage1_mask is None or self.ratio == 1.0:
+            stage1_mask = torch.ones(prefix, dtype=torch.bool, device=key.device)
+        if stage1_mask.shape != (prefix,) or stage1_mask.dtype != torch.bool:
+            raise ValueError("Expected one shared Stage 1 mask per prefix token")
+        allowed = torch.nonzero(stage1_mask, as_tuple=False).flatten()
+        candidates_small, selected_small, percentiles_small = select_cross_head(
+            scores.index_select(1, allowed), self.ratio,
+            final_budget_per_head=math.ceil(self.ratio * prefix),
+            low=self.low, high=self.high,
             closeness=self.closeness,
             candidate_multiplier=self.candidate_multiplier,
         )
+        candidates = torch.zeros((heads, prefix), dtype=torch.bool, device=key.device)
+        selected = torch.zeros_like(candidates)
+        percentiles = torch.full((heads, prefix), float("nan"), device=key.device)
+        candidates[:, allowed] = candidates_small
+        selected[:, allowed] = selected_small
+        percentiles[:, allowed] = percentiles_small
         tail = torch.ones((heads, observed), dtype=torch.bool, device=key.device)
+        self.cross_layer_trace.append(torch.cat((stage1_mask, tail[0])).cpu())
         candidate_full = torch.cat((candidates, tail), dim=1)
         selected_full = torch.cat((selected, tail), dim=1)
         self.candidate_trace.append(candidate_full.cpu())
@@ -200,6 +223,7 @@ class CrossHeadSnapKVCache(RetainedCache):
                 prefill_scores=torch.stack(self.score_trace).numpy(),
                 prefill_percentiles=torch.stack(self.percentile_trace).numpy(),
                 stage1_candidates=torch.stack(self.candidate_trace).numpy(),
+                cross_layer_stage1=torch.stack(self.cross_layer_trace).numpy(),
                 prefill_selected=torch.stack(self.prefill_selected).numpy(),
                 decode_selected=np.asarray(self.decode_selected, dtype=np.bool_),
                 decode_positions=np.arange(self.prompt_tokens,

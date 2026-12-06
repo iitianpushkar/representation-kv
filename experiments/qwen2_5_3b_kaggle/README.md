@@ -1,5 +1,21 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Three-stage cross-layer and cross-head experiment
+
+Import [`cross_layer70_cross_head_2gpu_kaggle.ipynb`](cross_layer70_cross_head_2gpu_kaggle.ipynb)
+for the hybrid-only run. It performs one full prefill and one 70% cross-layer
+candidate pass per HotpotQA example, then reuses them for final 10%, 5%, and 1%
+cross-head cache builds and decodes. Stage 1 keeps layer 0 full and retains
+70% of historical prefix positions in later layers; the latest 32 positions
+remain protected. Stage 2 compares unpooled KV-head scores only at the shared
+Stage 1 positions. Stage 3 applies within-head selection to the same combined
+final KV budget as SnapKV. No control method runs in this notebook.
+
+The full output root is
+`/kaggle/working/cross_layer70_cross_head_10_5_1/`, with `r010/`, `r005/`,
+and `r001/` condition folders. A separate `_smoke` root holds the two-example
+check. Each NPZ trace records all three selection masks.
+
 ## Cross-head SnapKV experiment
 
 Import [`cross_head_snapkv_2gpu_kaggle.ipynb`](cross_head_snapkv_2gpu_kaggle.ipynb)
