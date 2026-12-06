@@ -83,6 +83,11 @@ def select_cross_head(
     candidates = torch.zeros_like(eligible_flat)
     candidates[chosen] = True
     candidates = candidates.view_as(scores)
+    if candidate_multiplier == 1.0:
+        # Stage 1 + Stage 2 ablation: the cross-head mask itself fills the
+        # final budget, with no subsequent within-head Top-K pass.
+        assert int(candidates.sum()) == final_budget
+        return candidates, candidates.clone(), percentiles
 
     # Allocate the same total slots as SnapKV, allowing the two head quotas
     # to differ in proportion to the Stage 1 candidate counts.

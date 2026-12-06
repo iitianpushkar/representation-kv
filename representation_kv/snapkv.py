@@ -55,10 +55,12 @@ class SnapKVCache(RetainedCache):
         self.window = window
         self.kernel = kernel
         self.score_trace: list[torch.Tensor] = []
+        self.cross_layer_trace: list[torch.Tensor] = []
 
     def start_prefill(self, token_count: int) -> None:
         super().start_prefill(token_count)
         self.score_trace = []
+        self.cross_layer_trace = []
 
     def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
                       value: torch.Tensor, scale: float, groups: int) -> None:
@@ -67,20 +69,31 @@ class SnapKVCache(RetainedCache):
         self.store_prefill_scores(layer, scores, key, value)
 
     def store_prefill_scores(self, layer: int, scores: torch.Tensor | None,
-                             key: torch.Tensor, value: torch.Tensor) -> None:
+                             key: torch.Tensor, value: torch.Tensor,
+                             stage1_mask: torch.Tensor | None = None) -> None:
         length = key.shape[2]
         kv_heads = key.shape[1]
         observed = min(self.window, length)
         prefix = length - observed
+        if stage1_mask is None or self.ratio == 1.0:
+            stage1_mask = torch.ones(prefix, dtype=torch.bool, device=key.device)
+        if stage1_mask.shape != (prefix,) or stage1_mask.dtype != torch.bool:
+            raise ValueError("Expected one shared Stage 1 mask per prefix token")
+        self.cross_layer_trace.append(torch.cat((stage1_mask, torch.ones(
+            observed, dtype=torch.bool, device=key.device))).cpu())
         if self.ratio == 1.0 or prefix == 0:
             indices = torch.arange(length, device=key.device).expand(kv_heads, -1)
         else:
             if scores is None or scores.shape != (kv_heads, prefix):
                 raise ValueError("Expected one prefill score per head and prefix token")
             count = math.ceil(self.ratio * prefix)
+            allowed = torch.nonzero(stage1_mask, as_tuple=False).flatten()
+            if allowed.numel() < count:
+                raise ValueError("Stage 1 retained fewer positions than the final budget")
             # Stable ties and chronological cache order make reruns reproducible.
-            chosen = torch.argsort(scores, dim=-1, descending=True,
-                                   stable=True)[:, :count].sort(dim=-1).values
+            chosen = allowed[torch.argsort(scores[:, allowed], dim=-1,
+                                           descending=True, stable=True)[:, :count]]
+            chosen = chosen.sort(dim=-1).values
             tail = torch.arange(prefix, length, device=key.device).expand(kv_heads, -1)
             indices = torch.cat((chosen, tail), dim=-1)
 
@@ -126,6 +139,7 @@ class SnapKVCache(RetainedCache):
             np.savez_compressed(
                 stream,
                 prefill_scores=torch.stack(self.score_trace).numpy(),
+                cross_layer_stage1=torch.stack(self.cross_layer_trace).numpy(),
                 prefill_selected=torch.stack(self.prefill_selected).numpy(),
                 decode_selected=np.asarray(self.decode_selected, dtype=np.bool_),
                 decode_positions=np.arange(self.prompt_tokens,

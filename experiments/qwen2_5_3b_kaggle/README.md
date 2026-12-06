@@ -1,5 +1,20 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Two cross-layer ablations
+
+Import [`cross_layer70_two_stage_ablations_2gpu_kaggle.ipynb`](cross_layer70_two_stage_ablations_2gpu_kaggle.ipynb)
+to run only two methods at final 10%, 5%, and 1% budgets on the same 200
+HotpotQA examples. Both begin with the existing 70% cross-layer rule, keeping
+layer 0 full during Stage 1. The Stage 1 + Stage 2 method lets the cross-head
+decision fill the final budget directly. The Stage 1 + Stage 3 method first
+compacts to the Stage 1 positions, then recomputes SnapKV attention votes over
+that retained cache, applies width-5 average pooling in retained-token order,
+and independently selects each KV head's final entries. Both protect the
+latest 32 prompt positions and share one prefill and Stage 1 pass across the
+three final ratios of each example. The notebook writes the two methods to
+separate folders under
+`/kaggle/working/cross_layer70_two_stage_ablations_10_5_1/`.
+
 ## Three-stage cross-layer and cross-head experiment
 
 Import [`cross_layer70_cross_head_2gpu_kaggle.ipynb`](cross_layer70_cross_head_2gpu_kaggle.ipynb)

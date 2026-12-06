@@ -53,7 +53,9 @@ def make_parser():
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--method", choices=("attention_rank", "snapkv",
                                              "snapkv_no_pool", "cross_head_snapkv",
-                                             "cross_layer_cross_head"),
+                                             "cross_layer_cross_head",
+                                             "cross_layer_stage2_only",
+                                             "cross_layer_pooled_stage3"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--kernel", type=int, default=1,
@@ -174,11 +176,15 @@ def compressor_factory(args):
             model, ratio, args.window, args.snapkv_kernel)
     if args.method == "snapkv_no_pool":
         return lambda model, ratio: SnapKVQwen(model, ratio, args.window, 1)
-    if args.method in ("cross_head_snapkv", "cross_layer_cross_head"):
+    if args.method in ("cross_head_snapkv", "cross_layer_cross_head",
+                       "cross_layer_stage2_only"):
         return lambda model, ratio: CrossHeadSnapKVQwen(
             model, ratio, args.window, args.cross_head_low,
             args.cross_head_high, args.cross_head_closeness,
             args.cross_head_candidate_multiplier)
+    if args.method == "cross_layer_pooled_stage3":
+        return lambda model, ratio: SnapKVQwen(
+            model, ratio, args.window, args.snapkv_kernel)
     return lambda model, ratio: AttentionRankQwen(
         model, ratio, args.window, args.kernel)
 
@@ -192,20 +198,28 @@ def output_name(args):
         return f"qwen2_5_3b_cross_head_snapkv_{args.task}"
     if args.method == "cross_layer_cross_head":
         return f"qwen2_5_3b_cross_layer70_cross_head_{args.task}"
+    if args.method == "cross_layer_stage2_only":
+        return f"qwen2_5_3b_cross_layer70_stage2_{args.task}"
+    if args.method == "cross_layer_pooled_stage3":
+        return f"qwen2_5_3b_cross_layer70_pooled_stage3_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
 
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
-    if args.method == "cross_layer_cross_head":
+    if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
+                       "cross_layer_pooled_stage3"):
         config["cross_layer_stage1_retention"] = 0.70
+    if args.method == "cross_layer_stage2_only":
+        config["cross_head_candidate_multiplier"] = 1.0
     if args.method == "attention_rank":
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv",
-                       "cross_layer_cross_head"):
+                       "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
-    if args.method not in ("cross_head_snapkv", "cross_layer_cross_head"):
+    if args.method not in ("cross_head_snapkv", "cross_layer_cross_head",
+                           "cross_layer_stage2_only"):
         for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
                      "cross_head_candidate_multiplier"):
             config.pop(name, None)
@@ -233,8 +247,8 @@ def load_model(model_path: str):
 
 def main():
     args = parse_args()
-    if args.method == "cross_layer_cross_head":
-        raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for the hybrid method")
+    if args.method.startswith("cross_layer_"):
+        raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for cross-layer methods")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"
     root = Path(args.output_dir).expanduser().resolve()

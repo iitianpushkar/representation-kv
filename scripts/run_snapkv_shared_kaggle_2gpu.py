@@ -34,7 +34,8 @@ from score_longbench import score_condition
 
 RATIOS = (0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
-           "cross_layer_cross_head")
+           "cross_layer_cross_head", "cross_layer_stage2_only",
+           "cross_layer_pooled_stage3")
 
 
 def parse_args():
@@ -46,6 +47,8 @@ def parse_args():
 def verify_shared_args(args):
     if args.method not in METHODS or tuple(args.ratios) != RATIOS:
         raise ValueError("This shared-prefill run supports exactly 10%, 5%, and 1%")
+    if args.method == "cross_layer_pooled_stage3" and args.snapkv_kernel != 5:
+        raise ValueError("The pooled Stage 3 experiment uses kernel size 5")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
     verify_inputs(check)

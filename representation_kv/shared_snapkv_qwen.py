@@ -35,9 +35,11 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  high: float = 0.70, closeness: float = 0.15,
                  candidate_multiplier: float = 1.20):
         if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
-                          "cross_layer_cross_head"):
+                          "cross_layer_cross_head", "cross_layer_stage2_only",
+                          "cross_layer_pooled_stage3"):
             raise ValueError(f"Unsupported shared-prefill method: {method}")
-        kernel = snapkv_kernel if method == "snapkv" else 1
+        kernel = (snapkv_kernel if method in ("snapkv", "cross_layer_pooled_stage3")
+                  else 1)
         super().__init__(model, 1.0, window, kernel)
         self.method = method
         self.window = window
@@ -49,20 +51,27 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         self._keys: list[torch.Tensor] = []
         self._values: list[torch.Tensor] = []
         self._scores: list[torch.Tensor] = []
+        self._queries: list[torch.Tensor] = []
 
     def _store_prefill(self, layer, query, key, value, scale, groups):
         if layer != len(self._keys):
             raise RuntimeError("Expected transformer layers in forward order")
         self._keys.append(key)
         self._values.append(value)
-        self._scores.append(snapkv_scores(
-            query, key, self.window, self.scoring_kernel, scale, groups))
+        if self.method == "cross_layer_pooled_stage3":
+            self._queries.append(query[:, :, -min(self.window, key.shape[2]):].contiguous())
+            self._scores.append(snapkv_scores(
+                query, key, self.window, 1, scale, groups))
+        else:
+            self._scores.append(snapkv_scores(
+                query, key, self.window, self.scoring_kernel, scale, groups))
 
     def _attention(self, module, hidden_states, position_embeddings,
                    attention_mask, past_key_values=None, cache_position=None,
                    **kwargs):
         if self.phase == "decode" and self.method in (
-                "cross_head_snapkv", "cross_layer_cross_head"):
+                "cross_head_snapkv", "cross_layer_cross_head",
+                "cross_layer_stage2_only"):
             return CrossHeadSnapKVQwen._attention(
                 self, module, hidden_states, position_embeddings, attention_mask,
                 past_key_values=past_key_values, cache_position=cache_position,
@@ -76,7 +85,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
     def prefill(self, input_ids: torch.Tensor) -> SnapKVPrefill:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
             raise ValueError("Expected input_ids [1, nonempty_prompt]")
-        self._keys, self._values, self._scores = [], [], []
+        self._keys, self._values, self._scores, self._queries = [], [], [], []
         device = input_ids.device
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -96,19 +105,42 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
             raise RuntimeError("Prefill did not capture every transformer layer")
         stage1_masks = None
         stage1_seconds = 0.0
-        if self.method == "cross_layer_cross_head":
+        if self.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
+                           "cross_layer_pooled_stage3"):
             _sync(device)
             stage1_start = time.perf_counter()
             stage1_masks, _, _ = cross_layer_stage1(self._scores, ratio=0.70)
             _sync(device)
             stage1_seconds = time.perf_counter() - stage1_start
+        if self.method == "cross_layer_pooled_stage3":
+            assert stage1_masks is not None
+            _sync(device)
+            score_start = time.perf_counter()
+            pooled_scores = []
+            for layer, (key, raw_scores, mask, query_window) in enumerate(zip(
+                    self._keys, self._scores, stage1_masks, self._queries)):
+                prefix = raw_scores.shape[1]
+                allowed = torch.nonzero(mask, as_tuple=False).flatten()
+                tail = torch.arange(prefix, key.shape[2], device=key.device)
+                reduced_key = key.index_select(2, torch.cat((allowed, tail)))
+                module = self.model.model.layers[layer].self_attn
+                reduced_scores = snapkv_scores(
+                    query_window, reduced_key, self.window,
+                    self.scoring_kernel, module.scaling,
+                    module.num_key_value_groups)
+                restored = torch.full_like(raw_scores, float("nan"))
+                restored[:, allowed] = reduced_scores
+                pooled_scores.append(restored)
+            self._scores = pooled_scores
+            _sync(device)
+            seconds += time.perf_counter() - score_start
         snapshot = SnapKVPrefill(
             self._keys, self._values, self._scores,
             output.logits[:, -1].argmax(dim=-1, keepdim=True),
             input_ids.shape[1], seconds + stage1_seconds,
             stage1_masks, stage1_seconds,
         )
-        self._keys, self._values, self._scores = [], [], []
+        self._keys, self._values, self._scores, self._queries = [], [], [], []
         return snapshot
 
     @torch.inference_mode()
@@ -116,10 +148,13 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                      max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
-        if self.method in ("cross_head_snapkv", "cross_layer_cross_head"):
+        if self.method in ("cross_head_snapkv", "cross_layer_cross_head",
+                           "cross_layer_stage2_only"):
             cache = CrossHeadSnapKVCache(
                 len(snapshot.keys), ratio, self.window,
-                self.low, self.high, self.closeness, self.candidate_multiplier)
+                self.low, self.high, self.closeness,
+                1.0 if self.method == "cross_layer_stage2_only"
+                else self.candidate_multiplier)
         else:
             cache = SnapKVCache(len(snapshot.keys), ratio,
                                 self.window, self.scoring_kernel)
@@ -129,7 +164,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         cache.start_prefill(snapshot.prompt_tokens)
         for layer, (key, value, scores) in enumerate(zip(
                 snapshot.keys, snapshot.values, snapshot.scores)):
-            if self.method == "cross_layer_cross_head":
+            if self.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
+                               "cross_layer_pooled_stage3"):
                 assert snapshot.stage1_masks is not None
                 cache.store_prefill_scores(
                     layer, scores, key, value, snapshot.stage1_masks[layer])
