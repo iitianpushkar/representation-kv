@@ -62,16 +62,21 @@ class SnapKVCache(RetainedCache):
 
     def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
                       value: torch.Tensor, scale: float, groups: int) -> None:
+        scores = (snapkv_scores(query, key, self.window, self.kernel, scale, groups)
+                  if self.ratio != 1.0 else None)
+        self.store_prefill_scores(layer, scores, key, value)
+
+    def store_prefill_scores(self, layer: int, scores: torch.Tensor | None,
+                             key: torch.Tensor, value: torch.Tensor) -> None:
         length = key.shape[2]
         kv_heads = key.shape[1]
         observed = min(self.window, length)
         prefix = length - observed
         if self.ratio == 1.0 or prefix == 0:
-            scores = torch.empty((kv_heads, prefix), device=key.device)
             indices = torch.arange(length, device=key.device).expand(kv_heads, -1)
         else:
-            scores = snapkv_scores(query, key, self.window, self.kernel,
-                                   scale, groups)
+            if scores is None or scores.shape != (kv_heads, prefix):
+                raise ValueError("Expected one prefill score per head and prefix token")
             count = math.ceil(self.ratio * prefix)
             # Stable ties and chronological cache order make reruns reproducible.
             chosen = torch.argsort(scores, dim=-1, descending=True,
@@ -82,7 +87,7 @@ class SnapKVCache(RetainedCache):
         selected = torch.zeros((kv_heads, length), dtype=torch.bool, device=key.device)
         selected.scatter_(1, indices, True)
         score_row = torch.full((kv_heads, length), float("nan"), device=key.device)
-        if self.ratio != 1.0:
+        if self.ratio != 1.0 and prefix:
             score_row[:, :prefix] = scores
         self.score_trace.append(score_row.cpu())
         self.prefill_selected.append(selected.cpu())

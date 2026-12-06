@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Two T4 workers split examples; each example prefills once for three ratios."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+import torch
+
+from representation_kv.chunked_attention import CHUNK_SIZE_ENV
+from representation_kv.longbench import encode_prompt, records, task_configs
+from representation_kv.progress import configure_logging, log
+from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
+from plot_results import plot_summary
+from run_attention_rank_curve import check_full_baseline
+from run_attention_rank_kaggle import (
+    compressor_factory, config_for, ensure_model_path, load_model,
+    make_parser, output_name, verify_inputs,
+)
+from run_attention_rank_shared import prediction_row
+from run_curve import ratio_name, write_summary
+from score_longbench import score_condition
+
+
+RATIOS = (0.10, 0.05, 0.01)
+METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv")
+
+
+def parse_args():
+    parser = make_parser()
+    parser.set_defaults(ratios=list(RATIOS), method="cross_head_snapkv")
+    return parser.parse_args()
+
+
+def verify_shared_args(args):
+    if args.method not in METHODS or tuple(args.ratios) != RATIOS:
+        raise ValueError("This shared-prefill run supports exactly 10%, 5%, and 1%")
+    check = argparse.Namespace(**vars(args))
+    check.ratios = [1.0, *args.ratios]
+    verify_inputs(check)
+
+
+def result_root(args):
+    if args.output_dir is None:
+        args.output_dir = f"/kaggle/working/{output_name(args)}_shared"
+    return Path(args.output_dir).expanduser().resolve()
+
+
+def read_config(path):
+    args = argparse.Namespace(**json.loads(Path(path).read_text()))
+    args.snapkv_kernel = getattr(args, "snapkv_kernel", 5)
+    args.cross_head_low = getattr(args, "cross_head_low", 0.30)
+    args.cross_head_high = getattr(args, "cross_head_high", 0.70)
+    args.cross_head_closeness = getattr(args, "cross_head_closeness", 0.15)
+    args.cross_head_candidate_multiplier = getattr(
+        args, "cross_head_candidate_multiplier", 1.20)
+    return args
+
+
+def child_command(phase, config_file, worker=None):
+    command = [sys.executable, str(Path(__file__).resolve()),
+               "--internal-phase", phase, "--config-file", str(config_file)]
+    if worker is not None:
+        command += ["--worker-index", str(worker)]
+    return command
+
+
+def child_env(device):
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = device
+    return env
+
+
+def example_paths(root, name, task, index):
+    condition = root / name
+    return (condition / "examples" / task / f"{index:06d}.json",
+            condition / "scores" / task / f"{index:06d}.npz")
+
+
+def run_worker(args, root, worker):
+    configure_logging(root / f"worker_{worker}.log")
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError("Each worker must see one GPU")
+    report = root / "baseline_check.json"
+    if not report.exists() or json.loads(report.read_text()).get("matched") is not True:
+        raise RuntimeError("Full-cache baseline check must pass first")
+    with (root / ".model_load.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        model, tokenizer = load_model(args.model_path)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    shared = SharedPrefillSnapKVQwen(
+        model, args.method, args.window, args.snapkv_kernel,
+        args.cross_head_low, args.cross_head_high,
+        args.cross_head_closeness, args.cross_head_candidate_multiplier)
+    prompts, maximums = task_configs(args.longbench_code)
+    max_new = args.max_new_tokens or maximums[args.task]
+    max_prompt = min(args.max_context, model.config.max_position_embeddings) - max_new
+    total = sum(1 for _ in records(args.data_dir, args.task))
+    total = min(total, args.limit) if args.limit else total
+    names = [ratio_name(ratio) for ratio in RATIOS]
+    prefills = 0
+    for index, item in records(args.data_dir, args.task):
+        if index >= total:
+            break
+        if index % 2 != worker:
+            continue
+        pending = [(ratio, name) for ratio, name in zip(RATIOS, names)
+                   if not all(path.exists() for path in
+                              example_paths(root, name, args.task, index))]
+        if not pending:
+            continue
+        prompt = prompts[args.task].format(**item)
+        input_ids, original = encode_prompt(tokenizer, prompt, max_prompt)
+        input_ids = input_ids.to("cuda:0")
+        log.info("EXAMPLE_START worker=%d index=%d prompt_tokens=%d pending=%s",
+                 worker, index, input_ids.shape[1], [name for _, name in pending])
+        snapshot = shared.prefill(input_ids)
+        prefills += 1
+        log.info("SHARED_PREFILL_DONE worker=%d index=%d seconds=%.2f",
+                 worker, index, snapshot.seconds)
+        for ratio, name in pending:
+            result = shared.decode_ratio(snapshot, ratio, max_new,
+                                         tokenizer.eos_token_id)
+            row_path, trace_path = example_paths(root, name, args.task, index)
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            shared.cache.save_trace(trace_path)
+            relative_trace = f"scores/{args.task}/{index:06d}.npz"
+            row = prediction_row(index, item, input_ids, original, max_prompt,
+                                 result, relative_trace)
+            row["pred"] = tokenizer.decode(result.token_ids, skip_special_tokens=True)
+            if result.head_counts_prefill is not None:
+                row["head_counts_prefill"] = result.head_counts_prefill
+                row["head_counts_final"] = result.head_counts_final
+            row_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = row_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(row, ensure_ascii=False) + "\n")
+            temporary.replace(row_path)
+            log.info("RATIO_DONE worker=%d index=%d ratio=%s kv_mib=%.2f",
+                     worker, index, name, result.kv_bytes_final / 2**20)
+        del snapshot
+    log.info("WORKER_DONE worker=%d shared_prefills=%d", worker, prefills)
+
+
+def finalize(args, root):
+    total = sum(1 for _ in records(args.data_dir, args.task))
+    total = min(total, args.limit) if args.limit else total
+    names = [ratio_name(ratio) for ratio in RATIOS]
+    for name in names:
+        rows = []
+        for index in range(total):
+            row_path, trace_path = example_paths(root, name, args.task, index)
+            if not row_path.exists() or not trace_path.exists():
+                raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
+            row = json.loads(row_path.read_text())
+            if row["index"] != index:
+                raise RuntimeError(f"Wrong example index: {row_path}")
+            rows.append(row)
+        output = root / name / f"{args.task}.jsonl"
+        temporary = output.with_suffix(".jsonl.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        temporary.replace(output)
+        score_condition(args.longbench_code, root / name, [args.task])
+    write_summary(root, names, [args.task])
+    plot_summary(root)
+    log.info("RUN_DONE examples=%d ratios=%s summary=%s", total, names,
+             root / "curve_summary.csv")
+
+
+def main():
+    internal = argparse.ArgumentParser(add_help=False)
+    internal.add_argument("--internal-phase", choices=("baseline", "worker"))
+    internal.add_argument("--config-file")
+    internal.add_argument("--worker-index", type=int)
+    phase = internal.parse_known_args()[0]
+    if phase.internal_phase:
+        args = read_config(phase.config_file)
+        os.environ[CHUNK_SIZE_ENV] = str(args.prefill_chunk_size)
+        root = result_root(args)
+        if phase.internal_phase == "worker":
+            run_worker(args, root, phase.worker_index)
+        else:
+            configure_logging(root / "baseline.log")
+            model, tokenizer = load_model(args.model_path)
+            args.tasks = [args.task]
+            check_full_baseline(args, root, model, tokenizer,
+                                compressor_factory=compressor_factory(args))
+        return
+
+    args = parse_args()
+    root = result_root(args)
+    configure_logging(None if args.verify_only else root / "run.log")
+    verify_shared_args(args)
+    if args.verify_only:
+        log.info("VERIFY_ONLY_DONE method=%s ratios=%s", args.method, RATIOS)
+        return
+    if torch.cuda.device_count() != 2:
+        raise RuntimeError("Select Kaggle GPU T4 ×2")
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    devices = [x.strip() for x in visible.split(",")] if visible else ["0", "1"]
+    if len(devices) != 2:
+        raise RuntimeError("Expected two visible GPU IDs")
+    args.model_path = ensure_model_path(args.model_path)
+    verify_shared_args(args)
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / "run_config.json"
+    config = config_for(args)
+    if config_path.exists():
+        if json.loads(config_path.read_text()) != config:
+            raise RuntimeError(f"Run configuration differs from {config_path}")
+    else:
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+    (root / "parallel_plan.json").write_text(json.dumps({
+        "0": "even example indices", "1": "odd example indices",
+        "ratios_per_example": [ratio_name(ratio) for ratio in RATIOS],
+    }, indent=2) + "\n")
+    report = root / "baseline_check.json"
+    if not report.exists() or json.loads(report.read_text()).get("matched") is not True:
+        subprocess.run(child_command("baseline", config_path),
+                       env=child_env(devices[0]), check=True)
+    processes = [subprocess.Popen(child_command("worker", config_path, worker),
+                                  env=child_env(devices[worker]))
+                 for worker in range(2)]
+    try:
+        while any(process.poll() is None for process in processes):
+            if any(process.poll() not in (None, 0) for process in processes):
+                raise RuntimeError("A Kaggle worker failed")
+            time.sleep(2)
+        if any(process.returncode != 0 for process in processes):
+            raise RuntimeError("A Kaggle worker failed")
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            process.wait()
+    finalize(args, root)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log.exception("SHARED_SNAPKV_KAGGLE_FAILED")
+        raise

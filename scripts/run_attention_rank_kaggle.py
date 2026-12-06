@@ -23,6 +23,7 @@ from transformers import AutoTokenizer, Qwen2ForCausalLM
 
 from representation_kv.attention_rank_qwen import AttentionRankQwen
 from representation_kv.snapkv_qwen import SnapKVQwen
+from representation_kv.cross_head_snapkv_qwen import CrossHeadSnapKVQwen
 from representation_kv.chunked_attention import (
     CHUNK_SIZE_ENV, prefill_chunk_size, register_qwen_chunked_attention,
 )
@@ -50,13 +51,18 @@ def make_parser():
     parser.add_argument("--output-dir", default=None,
                         help="Defaults to /kaggle/working with a task-specific name")
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
-    parser.add_argument("--method", choices=("attention_rank", "snapkv"),
+    parser.add_argument("--method", choices=("attention_rank", "snapkv",
+                                             "snapkv_no_pool", "cross_head_snapkv"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--kernel", type=int, default=1,
                         help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--snapkv-kernel", type=int, default=5,
                         help="Odd-width average pooling kernel for SnapKV")
+    parser.add_argument("--cross-head-low", type=float, default=0.30)
+    parser.add_argument("--cross-head-high", type=float, default=0.70)
+    parser.add_argument("--cross-head-closeness", type=float, default=0.15)
+    parser.add_argument("--cross-head-candidate-multiplier", type=float, default=1.20)
     parser.add_argument("--max-context", type=int, default=8192,
                         help="Model context including reserved generation tokens")
     parser.add_argument("--prefill-chunk-size", type=int, default=128,
@@ -117,6 +123,10 @@ def verify_inputs(args):
     if (args.window < 1 or args.kernel < 1 or args.kernel % 2 != 1
             or args.snapkv_kernel < 1 or args.snapkv_kernel % 2 != 1):
         raise ValueError("Window must be positive and pooling kernels must be positive odd")
+    if not (0 <= args.cross_head_low < args.cross_head_high <= 1
+            and args.cross_head_closeness >= 0
+            and args.cross_head_candidate_multiplier >= 1):
+        raise ValueError("Invalid cross-head score bands or candidate multiplier")
     if args.limit is not None and args.limit < 1:
         raise ValueError("--limit must be positive")
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
@@ -161,6 +171,13 @@ def compressor_factory(args):
     if args.method == "snapkv":
         return lambda model, ratio: SnapKVQwen(
             model, ratio, args.window, args.snapkv_kernel)
+    if args.method == "snapkv_no_pool":
+        return lambda model, ratio: SnapKVQwen(model, ratio, args.window, 1)
+    if args.method == "cross_head_snapkv":
+        return lambda model, ratio: CrossHeadSnapKVQwen(
+            model, ratio, args.window, args.cross_head_low,
+            args.cross_head_high, args.cross_head_closeness,
+            args.cross_head_candidate_multiplier)
     return lambda model, ratio: AttentionRankQwen(
         model, ratio, args.window, args.kernel)
 
@@ -168,6 +185,10 @@ def compressor_factory(args):
 def output_name(args):
     if args.method == "snapkv":
         return f"qwen2_5_3b_snapkv_{args.task}"
+    if args.method == "snapkv_no_pool":
+        return f"qwen2_5_3b_snapkv_no_pool_{args.task}"
+    if args.method == "cross_head_snapkv":
+        return f"qwen2_5_3b_cross_head_snapkv_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
 
 
@@ -176,6 +197,12 @@ def config_for(args):
     if args.method == "attention_rank":
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
+    if args.method in ("snapkv_no_pool", "cross_head_snapkv"):
+        config.pop("snapkv_kernel", None)
+    if args.method != "cross_head_snapkv":
+        for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
+                     "cross_head_candidate_multiplier"):
+            config.pop(name, None)
     return config
 
 

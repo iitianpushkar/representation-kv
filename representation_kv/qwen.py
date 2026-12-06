@@ -33,6 +33,8 @@ class GenerationResult:
     layer_counts_final: list[int]
     peak_gpu_bytes: int | None
     cache_build_seconds: float = 0.0
+    head_counts_prefill: list[list[int]] | None = None
+    head_counts_final: list[list[int]] | None = None
 
 
 def _sync(device: torch.device) -> None:
@@ -145,6 +147,8 @@ class CompressedQwen:
             self.cache.finish_token_pass()
             kv_bytes_prefill = self.cache.kv_bytes()
             counts_prefill = self.cache.counts()
+            head_counts_prefill = (self.cache.head_counts()
+                                   if hasattr(self.cache, "head_counts") else None)
             if progress is not None:
                 progress("prefill_done", seconds=prefill_seconds,
                          kv_bytes=kv_bytes_prefill)
@@ -181,6 +185,9 @@ class CompressedQwen:
             self.cache.kv_bytes(), self.cache.metadata_bytes(), counts_prefill,
             self.cache.counts(),
             torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+            head_counts_prefill=head_counts_prefill,
+            head_counts_final=(self.cache.head_counts()
+                               if hasattr(self.cache, "head_counts") else None),
         )
 
 

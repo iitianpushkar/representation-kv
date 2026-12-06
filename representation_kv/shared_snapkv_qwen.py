@@ -1,0 +1,163 @@
+"""One exact prompt prefill and SnapKV score pass for several cache ratios."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+
+import torch
+
+from .cross_head_snapkv import CrossHeadSnapKVCache
+from .cross_head_snapkv_qwen import CrossHeadSnapKVQwen
+from .qwen import GenerationResult, _sync
+from .snapkv import SnapKVCache, snapkv_scores
+from .snapkv_qwen import SnapKVQwen
+
+
+@dataclass
+class SnapKVPrefill:
+    keys: list[torch.Tensor]
+    values: list[torch.Tensor]
+    scores: list[torch.Tensor]
+    first_token: torch.Tensor
+    prompt_tokens: int
+    seconds: float
+
+
+class SharedPrefillSnapKVQwen(SnapKVQwen):
+    """Capture full prompt K/V once; build and decode each requested ratio."""
+
+    def __init__(self, model: torch.nn.Module, method: str, window: int = 32,
+                 snapkv_kernel: int = 5, low: float = 0.30,
+                 high: float = 0.70, closeness: float = 0.15,
+                 candidate_multiplier: float = 1.20):
+        if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv"):
+            raise ValueError(f"Unsupported shared-prefill method: {method}")
+        kernel = snapkv_kernel if method == "snapkv" else 1
+        super().__init__(model, 1.0, window, kernel)
+        self.method = method
+        self.window = window
+        self.scoring_kernel = kernel
+        self.low = low
+        self.high = high
+        self.closeness = closeness
+        self.candidate_multiplier = candidate_multiplier
+        self._keys: list[torch.Tensor] = []
+        self._values: list[torch.Tensor] = []
+        self._scores: list[torch.Tensor] = []
+
+    def _store_prefill(self, layer, query, key, value, scale, groups):
+        if layer != len(self._keys):
+            raise RuntimeError("Expected transformer layers in forward order")
+        self._keys.append(key)
+        self._values.append(value)
+        self._scores.append(snapkv_scores(
+            query, key, self.window, self.scoring_kernel, scale, groups))
+
+    def _attention(self, module, hidden_states, position_embeddings,
+                   attention_mask, past_key_values=None, cache_position=None,
+                   **kwargs):
+        if self.phase == "decode" and self.method == "cross_head_snapkv":
+            return CrossHeadSnapKVQwen._attention(
+                self, module, hidden_states, position_embeddings, attention_mask,
+                past_key_values=past_key_values, cache_position=cache_position,
+                **kwargs)
+        return super()._attention(
+            module, hidden_states, position_embeddings, attention_mask,
+            past_key_values=past_key_values, cache_position=cache_position,
+            **kwargs)
+
+    @torch.inference_mode()
+    def prefill(self, input_ids: torch.Tensor) -> SnapKVPrefill:
+        if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
+            raise ValueError("Expected input_ids [1, nonempty_prompt]")
+        self._keys, self._values, self._scores = [], [], []
+        device = input_ids.device
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        self.phase = "prefill"
+        with self._patched():
+            _sync(device)
+            start = time.perf_counter()
+            output = self.model(
+                input_ids=input_ids,
+                attention_mask={"full_attention": None},
+                use_cache=False,
+                logits_to_keep=1,
+            )
+            _sync(device)
+            seconds = time.perf_counter() - start
+        if len(self._keys) != self.model.config.num_hidden_layers:
+            raise RuntimeError("Prefill did not capture every transformer layer")
+        snapshot = SnapKVPrefill(
+            self._keys, self._values, self._scores,
+            output.logits[:, -1].argmax(dim=-1, keepdim=True),
+            input_ids.shape[1], seconds,
+        )
+        self._keys, self._values, self._scores = [], [], []
+        return snapshot
+
+    @torch.inference_mode()
+    def decode_ratio(self, snapshot: SnapKVPrefill, ratio: float,
+                     max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive")
+        if self.method == "cross_head_snapkv":
+            cache = CrossHeadSnapKVCache(
+                len(snapshot.keys), ratio, self.window,
+                self.low, self.high, self.closeness, self.candidate_multiplier)
+        else:
+            cache = SnapKVCache(len(snapshot.keys), ratio,
+                                self.window, self.scoring_kernel)
+        device = snapshot.first_token.device
+        _sync(device)
+        start = time.perf_counter()
+        cache.start_prefill(snapshot.prompt_tokens)
+        for layer, (key, value, scores) in enumerate(zip(
+                snapshot.keys, snapshot.values, snapshot.scores)):
+            cache.store_prefill_scores(layer, scores, key, value)
+        cache.finish_token_pass()
+        _sync(device)
+        cache_build_seconds = time.perf_counter() - start
+        self.cache = cache
+        counts_prefill = cache.counts()
+        head_counts_prefill = (cache.head_counts()
+                               if hasattr(cache, "head_counts") else None)
+        kv_bytes_prefill = cache.kv_bytes()
+        next_id = snapshot.first_token
+        tokens: list[int] = []
+        decode_seconds = 0.0
+        with self._patched():
+            for step in range(max_new_tokens):
+                token = int(next_id.item())
+                tokens.append(token)
+                if token == eos_token_id or step + 1 == max_new_tokens:
+                    break
+                self.phase = "decode"
+                cache.start_decode_token()
+                position = snapshot.prompt_tokens + step
+                position_tensor = torch.tensor([position], device=device)
+                _sync(device)
+                start = time.perf_counter()
+                output = self.model(
+                    input_ids=next_id,
+                    attention_mask={"full_attention": None},
+                    cache_position=position_tensor,
+                    position_ids=position_tensor.unsqueeze(0),
+                    use_cache=False,
+                    logits_to_keep=1,
+                )
+                _sync(device)
+                decode_seconds += time.perf_counter() - start
+                cache.finish_token_pass()
+                next_id = output.logits[:, -1].argmax(dim=-1, keepdim=True)
+        return GenerationResult(
+            tokens, snapshot.seconds + cache_build_seconds,
+            decode_seconds, kv_bytes_prefill,
+            cache.kv_bytes(), cache.metadata_bytes(), counts_prefill,
+            cache.counts(),
+            torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+            cache_build_seconds,
+            head_counts_prefill,
+            cache.head_counts() if hasattr(cache, "head_counts") else None,
+        )

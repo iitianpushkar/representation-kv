@@ -1,0 +1,215 @@
+"""Two-stage, position-aligned cross-head selection using SnapKV votes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .cache import RetainedCache
+from .snapkv import snapkv_scores
+
+
+def score_percentiles(scores: torch.Tensor) -> torch.Tensor:
+    """Per-head midranks, so tied attention scores receive the same rank."""
+    heads, length = scores.shape
+    if length == 0:
+        return scores.clone()
+    ranks = torch.empty_like(scores)
+    for head in range(heads):
+        ordered = scores[head].sort().values.contiguous()
+        left = torch.searchsorted(ordered, scores[head].contiguous(), right=False)
+        right = torch.searchsorted(ordered, scores[head].contiguous(), right=True)
+        ranks[head] = (left + right - 1).float() / (2 * max(length - 1, 1))
+    return ranks
+
+
+def select_cross_head(
+    scores: torch.Tensor, ratio: float, *, low: float = 0.30,
+    high: float = 0.70, closeness: float = 0.15,
+    candidate_multiplier: float = 1.20,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return Stage 1 candidates, final per-head mask, and percentiles.
+
+    The total final head-token budget equals independent SnapKV. Stage 1
+    compares both heads at each original position, then retains an oversized
+    candidate pool. Stage 2 applies per-head Top-K only within that pool.
+    """
+    if scores.ndim != 2 or scores.shape[0] != 2:
+        raise ValueError("Cross-head selection requires scores [2, positions]")
+    if not 0 < ratio <= 1 or not 0 <= low < high <= 1:
+        raise ValueError("Invalid retention ratio or percentile bands")
+    if closeness < 0 or candidate_multiplier < 1:
+        raise ValueError("Closeness must be nonnegative and candidates >= budget")
+    heads, length = scores.shape
+    percentiles = score_percentiles(scores)
+    if length == 0 or ratio == 1:
+        full = torch.ones_like(scores, dtype=torch.bool)
+        return full, full.clone(), percentiles
+
+    gap = (percentiles[0] - percentiles[1]).abs()
+    eligible = percentiles >= low
+    different = gap > closeness
+    winner = percentiles.argmax(dim=0)
+    eligible[:, different] = False
+    columns = torch.nonzero(different & (percentiles.max(dim=0).values >= low),
+                            as_tuple=False).flatten()
+    eligible[winner[columns], columns] = True
+
+    final_budget = heads * math.ceil(ratio * length)
+    candidate_budget = min(heads * length,
+                           max(final_budget, math.ceil(candidate_multiplier * final_budget)))
+    # Give both-high, close pairs first access to the candidate pool. Medium
+    # pairs remain provisional and compete on their original attention scores.
+    flat_scores = scores.flatten()
+    order = torch.argsort(flat_scores, descending=True, stable=True)
+    eligible_flat = eligible.flatten()
+    strong_pair = ((percentiles >= high).all(dim=0) & ~different)
+    strong_flat = strong_pair.repeat(heads)
+    priority = torch.cat((order[eligible_flat[order] & strong_flat[order]],
+                          order[eligible_flat[order] & ~strong_flat[order]]))
+    chosen = priority[:candidate_budget]
+    if chosen.numel() < candidate_budget:
+        rejected = order[~eligible_flat[order]]
+        chosen = torch.cat((chosen, rejected[:candidate_budget - chosen.numel()]))
+    candidates = torch.zeros_like(eligible_flat)
+    candidates[chosen] = True
+    candidates = candidates.view_as(scores)
+
+    # Allocate the same total slots as SnapKV, allowing the two head quotas
+    # to differ in proportion to the Stage 1 candidate counts.
+    counts = candidates.sum(dim=1)
+    first = round(final_budget * int(counts[0]) / int(counts.sum()))
+    first = min(int(counts[0]), max(final_budget - int(counts[1]), first))
+    quotas = (first, final_budget - first)
+    selected = torch.zeros_like(candidates)
+    for head, quota in enumerate(quotas):
+        positions = torch.nonzero(candidates[head], as_tuple=False).flatten()
+        ranked = torch.argsort(scores[head, positions], descending=True, stable=True)
+        selected[head, positions[ranked[:quota]]] = True
+    assert int(selected.sum()) == final_budget
+    return candidates, selected, percentiles
+
+
+@dataclass
+class HeadLayerKV:
+    keys: list[torch.Tensor]
+    values: list[torch.Tensor]
+    positions: list[torch.Tensor]
+
+
+class CrossHeadSnapKVCache(RetainedCache):
+    """Compact K/V lists permit different historical lengths per KV head."""
+
+    def __init__(self, layers: int, ratio: float, window: int = 32,
+                 low: float = 0.30, high: float = 0.70,
+                 closeness: float = 0.15, candidate_multiplier: float = 1.20):
+        super().__init__(layers, ratio)
+        if window < 1:
+            raise ValueError("window must be positive")
+        self.window = window
+        self.low = low
+        self.high = high
+        self.closeness = closeness
+        self.candidate_multiplier = candidate_multiplier
+        self.candidate_trace: list[torch.Tensor] = []
+        self.score_trace: list[torch.Tensor] = []
+        self.percentile_trace: list[torch.Tensor] = []
+
+    def start_prefill(self, token_count: int) -> None:
+        super().start_prefill(token_count)
+        self.candidate_trace = []
+        self.score_trace = []
+        self.percentile_trace = []
+
+    def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
+                      value: torch.Tensor, scale: float, groups: int) -> None:
+        scores = snapkv_scores(query, key, self.window, 1, scale, groups)
+        self.store_prefill_scores(layer, scores, key, value)
+
+    def store_prefill_scores(self, layer: int, scores: torch.Tensor,
+                             key: torch.Tensor, value: torch.Tensor) -> None:
+        length = key.shape[2]
+        heads = key.shape[1]
+        if heads != 2:
+            raise ValueError("This experiment requires exactly two KV heads")
+        observed = min(self.window, length)
+        if scores.shape != (heads, length - observed):
+            raise ValueError("Expected one prefill score per head and prefix token")
+        candidates, selected, percentiles = select_cross_head(
+            scores, self.ratio, low=self.low, high=self.high,
+            closeness=self.closeness,
+            candidate_multiplier=self.candidate_multiplier,
+        )
+        tail = torch.ones((heads, observed), dtype=torch.bool, device=key.device)
+        candidate_full = torch.cat((candidates, tail), dim=1)
+        selected_full = torch.cat((selected, tail), dim=1)
+        self.candidate_trace.append(candidate_full.cpu())
+        self.prefill_selected.append(selected_full.cpu())
+        self.score_trace.append(torch.cat((scores, torch.full(
+            (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
+        self.percentile_trace.append(torch.cat((percentiles, torch.full(
+            (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
+        positions = [torch.nonzero(selected_full[h], as_tuple=False).flatten()
+                     for h in range(heads)]
+        self.layers[layer] = HeadLayerKV(
+            [key[:, h:h + 1].index_select(2, positions[h]).contiguous()
+             for h in range(heads)],
+            [value[:, h:h + 1].index_select(2, positions[h]).contiguous()
+             for h in range(heads)],
+            positions,
+        )
+
+    def store_decode(self, layer: int, position: int, key: torch.Tensor,
+                     value: torch.Tensor) -> bool:
+        entry = self.layers[layer]
+        assert entry is not None
+        for head in range(len(entry.keys)):
+            entry.keys[head] = torch.cat((entry.keys[head], key[:, head:head + 1]), dim=2)
+            entry.values[head] = torch.cat((entry.values[head], value[:, head:head + 1]), dim=2)
+            entry.positions[head] = torch.cat((entry.positions[head], torch.tensor(
+                [position], dtype=torch.long, device=key.device)))
+        self.decode_selected[layer].append(True)
+        return True
+
+    def head_counts(self) -> list[list[int]]:
+        return [[item.shape[2] for item in entry.keys] if entry is not None else []
+                for entry in self.layers]
+
+    def counts(self) -> list[float]:
+        return [sum(row) / len(row) if row else 0 for row in self.head_counts()]
+
+    def kv_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for entry in self.layers
+                   if entry is not None for t in (*entry.keys, *entry.values))
+
+    def metadata_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for entry in self.layers
+                   if entry is not None for t in entry.positions)
+
+    def save_trace(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        with temporary.open("wb") as stream:
+            np.savez_compressed(
+                stream,
+                prefill_scores=torch.stack(self.score_trace).numpy(),
+                prefill_percentiles=torch.stack(self.percentile_trace).numpy(),
+                stage1_candidates=torch.stack(self.candidate_trace).numpy(),
+                prefill_selected=torch.stack(self.prefill_selected).numpy(),
+                decode_selected=np.asarray(self.decode_selected, dtype=np.bool_),
+                decode_positions=np.arange(self.prompt_tokens,
+                                           self.prompt_tokens + len(self.decode_selected[0])),
+                observation_window=self.window,
+                pooling_kernel=1,
+                selection_scope="position_aligned_cross_head_then_per_head",
+                low_percentile=self.low,
+                high_percentile=self.high,
+                closeness=self.closeness,
+                candidate_multiplier=self.candidate_multiplier,
+            )
+        temporary.replace(path)

@@ -120,7 +120,7 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
                         "prompt_tokens": example["prompt_tokens"],
                         "removed_prompt_tokens": removed,
                     })
-            rows.append({
+            summary = {
                 "condition": name,
                 "requested_later_layer_retention": int(name[1:]) / 100,
                 "task": task,
@@ -135,7 +135,19 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
                 "prefill_seconds": mean("prefill_seconds"),
                 "decode_seconds": mean("decode_seconds"),
                 "generated_tokens": mean("generated_tokens"),
-            })
+                "decode_tokens_per_second": (
+                    sum(max(int(example["generated_tokens"]) - 1, 0)
+                        for example in examples) /
+                    max(sum(float(example["decode_seconds"]) for example in examples), 1e-12)
+                ),
+            }
+            if all(example.get("head_counts_prefill") is not None for example in examples):
+                for head in range(2):
+                    summary[f"head{head}_retention_prefill"] = sum(
+                        sum(layer[head] for layer in example["head_counts_prefill"])
+                        / (len(example["head_counts_prefill"]) * example["prompt_tokens"])
+                        for example in examples) / len(examples)
+            rows.append(summary)
     if rows:
         with (root / "curve_summary.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))

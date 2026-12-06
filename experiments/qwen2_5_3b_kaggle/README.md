@@ -1,5 +1,27 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Cross-head SnapKV experiment
+
+Import [`cross_head_snapkv_2gpu_kaggle.ipynb`](cross_head_snapkv_2gpu_kaggle.ipynb)
+to run standard SnapKV, no-pooling independent SnapKV, and two-stage cross-head
+selection at only 10%, 5%, and 1% on the same 200 HotpotQA prompts. The new
+`run_snapkv_shared_kaggle_2gpu.py` launcher partitions examples between T4s.
+Within each method, one full prompt prefill and score pass serves all three
+ratios of an example. The new method scores both KV heads
+at every original prompt position before pruning. It compares per-head score
+percentiles to create an oversized candidate mask, then applies each head's
+original unpooled attention scores within that mask. The combined final
+historical K/V count matches independent SnapKV. The latest 32 prompt positions
+are protected in both heads. The notebook runs the CPU check, two-example GPU
+smoke tests, full two-T4 curves, and a measured-memory comparison.
+
+The Stage 1 cutoffs are low percentile 0.30, high percentile 0.70, closeness
+0.15, and candidate multiplier 1.20. These are command-line parameters and
+are saved in each run's configuration and score traces. Stage 1 may restore
+the highest-scoring rejected pairs if needed to meet the requested candidate
+and final cache budgets; inspect `stage1_candidates` in each NPZ trace to
+observe this case. No pooling is applied to the cross-head scores.
+
 ## SnapKV comparison on the same HotpotQA setup
 
 Import [`snapkv_2gpu_kaggle.ipynb`](snapkv_2gpu_kaggle.ipynb) after attaching

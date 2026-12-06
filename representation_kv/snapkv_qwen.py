@@ -48,9 +48,11 @@ class SnapKVQwen(CompressedQwen):
         )
         output = module.o_proj(output.transpose(1, 2).reshape(1, sequence_length, -1))
         if self.phase == "prefill":
-            self.cache.store_prefill(layer, query, key, value,
-                                     module.scaling, groups)
+            self._store_prefill(layer, query, key, value, module.scaling, groups)
         else:
             assert cache_position is not None and cache_position.numel() == 1
             self.cache.store_decode(layer, int(cache_position.item()), key, value)
         return output, None
+
+    def _store_prefill(self, layer, query, key, value, scale, groups):
+        self.cache.store_prefill(layer, query, key, value, scale, groups)

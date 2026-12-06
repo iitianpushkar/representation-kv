@@ -157,6 +157,9 @@ def run_condition(args, model=None, tokenizer=None, compressor_factory=None):
                     "peak_gpu_bytes": result.peak_gpu_bytes,
                     "score_trace": score_trace,
                 }
+                if result.head_counts_prefill is not None:
+                    row["head_counts_prefill"] = result.head_counts_prefill
+                    row["head_counts_final"] = result.head_counts_final
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 stream.flush()
                 processed += 1
