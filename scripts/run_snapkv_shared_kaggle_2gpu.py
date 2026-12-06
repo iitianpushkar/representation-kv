@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Two T4 workers split examples; each example prefills once for three ratios."""
+"""Two T4 workers split examples; each example shares one prefill across jobs."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -35,7 +36,8 @@ from score_longbench import score_condition
 RATIOS = (0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
            "cross_layer_cross_head", "cross_layer_stage2_only",
-           "cross_layer_pooled_stage3")
+           "cross_layer_pooled_stage3", "cross_layer_ablation_pair")
+PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 
 
 def parse_args():
@@ -47,7 +49,8 @@ def parse_args():
 def verify_shared_args(args):
     if args.method not in METHODS or tuple(args.ratios) != RATIOS:
         raise ValueError("This shared-prefill run supports exactly 10%, 5%, and 1%")
-    if args.method == "cross_layer_pooled_stage3" and args.snapkv_kernel != 5:
+    if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair") \
+            and args.snapkv_kernel != 5:
         raise ValueError("The pooled Stage 3 experiment uses kernel size 5")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
@@ -102,10 +105,22 @@ def run_worker(args, root, worker):
         fcntl.flock(lock, fcntl.LOCK_EX)
         model, tokenizer = load_model(args.model_path)
         fcntl.flock(lock, fcntl.LOCK_UN)
-    shared = SharedPrefillSnapKVQwen(
-        model, args.method, args.window, args.snapkv_kernel,
-        args.cross_head_low, args.cross_head_high,
-        args.cross_head_closeness, args.cross_head_candidate_multiplier)
+    paired = args.method == "cross_layer_ablation_pair"
+    if paired:
+        pooled = SharedPrefillSnapKVQwen(
+            model, "cross_layer_pooled_stage3", args.window, args.snapkv_kernel)
+        stage2 = SharedPrefillSnapKVQwen(
+            model, "cross_layer_stage2_only", args.window, 1,
+            args.cross_head_low, args.cross_head_high,
+            args.cross_head_closeness, 1.0)
+        decoders = dict(zip(PAIRED_LABELS, (stage2, pooled)))
+        prefiller = pooled
+    else:
+        prefiller = SharedPrefillSnapKVQwen(
+            model, args.method, args.window, args.snapkv_kernel,
+            args.cross_head_low, args.cross_head_high,
+            args.cross_head_closeness, args.cross_head_candidate_multiplier)
+        decoders = {None: prefiller}
     prompts, maximums = task_configs(args.longbench_code)
     max_new = args.max_new_tokens or maximums[args.task]
     max_prompt = min(args.max_context, model.config.max_position_embeddings) - max_new
@@ -118,26 +133,38 @@ def run_worker(args, root, worker):
             break
         if index % 2 != worker:
             continue
-        pending = [(ratio, name) for ratio, name in zip(RATIOS, names)
-                   if not all(path.exists() for path in
-                              example_paths(root, name, args.task, index))]
+        pending = [
+            (label, ratio, name)
+            for label in decoders for ratio, name in zip(RATIOS, names)
+            if not all(path.exists() for path in example_paths(
+                root / label if label else root, name, args.task, index))
+        ]
         if not pending:
             continue
         prompt = prompts[args.task].format(**item)
         input_ids, original = encode_prompt(tokenizer, prompt, max_prompt)
         input_ids = input_ids.to("cuda:0")
         log.info("EXAMPLE_START worker=%d index=%d prompt_tokens=%d pending=%s",
-                 worker, index, input_ids.shape[1], [name for _, name in pending])
-        snapshot = shared.prefill(input_ids)
+                 worker, index, input_ids.shape[1],
+                 [f"{label or args.method}:{name}" for label, _, name in pending])
+        snapshot = prefiller.prefill(input_ids)
+        if paired:
+            assert snapshot.raw_scores is not None
+            snapshots = {PAIRED_LABELS[0]: replace(snapshot, scores=snapshot.raw_scores),
+                         PAIRED_LABELS[1]: snapshot}
+        else:
+            snapshots = {None: snapshot}
         prefills += 1
         log.info("SHARED_PREFILL_DONE worker=%d index=%d seconds=%.2f",
                  worker, index, snapshot.seconds)
-        for ratio, name in pending:
-            result = shared.decode_ratio(snapshot, ratio, max_new,
-                                         tokenizer.eos_token_id)
-            row_path, trace_path = example_paths(root, name, args.task, index)
+        for label, ratio, name in pending:
+            decoder = decoders[label]
+            result = decoder.decode_ratio(snapshots[label], ratio, max_new,
+                                          tokenizer.eos_token_id)
+            method_root = root / label if label else root
+            row_path, trace_path = example_paths(method_root, name, args.task, index)
             trace_path.parent.mkdir(parents=True, exist_ok=True)
-            shared.cache.save_trace(trace_path)
+            decoder.cache.save_trace(trace_path)
             relative_trace = f"scores/{args.task}/{index:06d}.npz"
             row = prediction_row(index, item, input_ids, original, max_prompt,
                                  result, relative_trace)
@@ -149,8 +176,9 @@ def run_worker(args, root, worker):
             temporary = row_path.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(row, ensure_ascii=False) + "\n")
             temporary.replace(row_path)
-            log.info("RATIO_DONE worker=%d index=%d ratio=%s kv_mib=%.2f",
-                     worker, index, name, result.kv_bytes_final / 2**20)
+            log.info("RATIO_DONE worker=%d index=%d method=%s ratio=%s kv_mib=%.2f",
+                     worker, index, label or args.method, name,
+                     result.kv_bytes_final / 2**20)
         del snapshot
     log.info("WORKER_DONE worker=%d shared_prefills=%d", worker, prefills)
 
@@ -159,27 +187,32 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in RATIOS]
-    for name in names:
-        rows = []
-        for index in range(total):
-            row_path, trace_path = example_paths(root, name, args.task, index)
-            if not row_path.exists() or not trace_path.exists():
-                raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
-            row = json.loads(row_path.read_text())
-            if row["index"] != index:
-                raise RuntimeError(f"Wrong example index: {row_path}")
-            rows.append(row)
-        output = root / name / f"{args.task}.jsonl"
-        temporary = output.with_suffix(".jsonl.tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            for row in rows:
-                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-        temporary.replace(output)
-        score_condition(args.longbench_code, root / name, [args.task])
-    write_summary(root, names, [args.task])
-    plot_summary(root)
-    log.info("RUN_DONE examples=%d ratios=%s summary=%s", total, names,
-             root / "curve_summary.csv")
+    labels = PAIRED_LABELS if args.method == "cross_layer_ablation_pair" else (None,)
+    for label in labels:
+        method_root = root / label if label else root
+        for name in names:
+            rows = []
+            for index in range(total):
+                row_path, trace_path = example_paths(
+                    method_root, name, args.task, index)
+                if not row_path.exists() or not trace_path.exists():
+                    raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
+                row = json.loads(row_path.read_text())
+                if row["index"] != index:
+                    raise RuntimeError(f"Wrong example index: {row_path}")
+                rows.append(row)
+            output = method_root / name / f"{args.task}.jsonl"
+            temporary = output.with_suffix(".jsonl.tmp")
+            with temporary.open("w", encoding="utf-8") as stream:
+                for row in rows:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            temporary.replace(output)
+            score_condition(args.longbench_code, method_root / name, [args.task])
+        write_summary(method_root, names, [args.task])
+        plot_summary(method_root)
+        log.info("METHOD_DONE method=%s summary=%s", label or args.method,
+                 method_root / "curve_summary.csv")
+    log.info("RUN_DONE examples=%d ratios=%s methods=%s", total, names, labels)
 
 
 def main():
@@ -228,6 +261,11 @@ def main():
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
         "ratios_per_example": [ratio_name(ratio) for ratio in RATIOS],
+        "methods_per_example": list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
+                               else [args.method],
+        "prefills_per_example": 1,
+        "stage1_passes_per_example": 1 if args.method == "cross_layer_ablation_pair"
+                                      else None,
     }, indent=2) + "\n")
     report = root / "baseline_check.json"
     if not report.exists() or json.loads(report.read_text()).get("matched") is not True:

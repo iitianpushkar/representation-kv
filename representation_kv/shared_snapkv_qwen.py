@@ -25,6 +25,7 @@ class SnapKVPrefill:
     seconds: float
     stage1_masks: list[torch.Tensor] | None = None
     stage1_seconds: float = 0.0
+    raw_scores: list[torch.Tensor] | None = None
 
 
 class SharedPrefillSnapKVQwen(SnapKVQwen):
@@ -114,12 +115,13 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
             stage1_seconds = time.perf_counter() - stage1_start
         if self.method == "cross_layer_pooled_stage3":
             assert stage1_masks is not None
+            raw_scores = self._scores
             _sync(device)
             score_start = time.perf_counter()
             pooled_scores = []
-            for layer, (key, raw_scores, mask, query_window) in enumerate(zip(
+            for layer, (key, layer_scores, mask, query_window) in enumerate(zip(
                     self._keys, self._scores, stage1_masks, self._queries)):
-                prefix = raw_scores.shape[1]
+                prefix = layer_scores.shape[1]
                 allowed = torch.nonzero(mask, as_tuple=False).flatten()
                 tail = torch.arange(prefix, key.shape[2], device=key.device)
                 reduced_key = key.index_select(2, torch.cat((allowed, tail)))
@@ -128,17 +130,19 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                     query_window, reduced_key, self.window,
                     self.scoring_kernel, module.scaling,
                     module.num_key_value_groups)
-                restored = torch.full_like(raw_scores, float("nan"))
+                restored = torch.full_like(layer_scores, float("nan"))
                 restored[:, allowed] = reduced_scores
                 pooled_scores.append(restored)
             self._scores = pooled_scores
             _sync(device)
             seconds += time.perf_counter() - score_start
+        else:
+            raw_scores = None
         snapshot = SnapKVPrefill(
             self._keys, self._values, self._scores,
             output.logits[:, -1].argmax(dim=-1, keepdim=True),
             input_ids.shape[1], seconds + stage1_seconds,
-            stage1_masks, stage1_seconds,
+            stage1_masks, stage1_seconds, raw_scores,
         )
         self._keys, self._values, self._scores, self._queries = [], [], [], []
         return snapshot

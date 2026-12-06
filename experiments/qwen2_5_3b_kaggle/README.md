@@ -10,8 +10,9 @@ decision fill the final budget directly. The Stage 1 + Stage 3 method first
 compacts to the Stage 1 positions, then recomputes SnapKV attention votes over
 that retained cache, applies width-5 average pooling in retained-token order,
 and independently selects each KV head's final entries. Both protect the
-latest 32 prompt positions and share one prefill and Stage 1 pass across the
-three final ratios of each example. The notebook writes the two methods to
+latest 32 prompt positions. A single prefill and Stage 1 pass per example
+serves both methods and all three final ratios; post-Stage 1 pooled scores
+are computed from that same prefill. The notebook writes the two methods to
 separate folders under
 `/kaggle/working/cross_layer70_two_stage_ablations_10_5_1/`.
 

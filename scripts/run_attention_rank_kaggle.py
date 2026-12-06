@@ -55,7 +55,8 @@ def make_parser():
                                              "snapkv_no_pool", "cross_head_snapkv",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
-                                             "cross_layer_pooled_stage3"),
+                                             "cross_layer_pooled_stage3",
+                                             "cross_layer_ablation_pair"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
     parser.add_argument("--kernel", type=int, default=1,
@@ -182,7 +183,7 @@ def compressor_factory(args):
             model, ratio, args.window, args.cross_head_low,
             args.cross_head_high, args.cross_head_closeness,
             args.cross_head_candidate_multiplier)
-    if args.method == "cross_layer_pooled_stage3":
+    if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
         return lambda model, ratio: SnapKVQwen(
             model, ratio, args.window, args.snapkv_kernel)
     return lambda model, ratio: AttentionRankQwen(
@@ -202,15 +203,22 @@ def output_name(args):
         return f"qwen2_5_3b_cross_layer70_stage2_{args.task}"
     if args.method == "cross_layer_pooled_stage3":
         return f"qwen2_5_3b_cross_layer70_pooled_stage3_{args.task}"
+    if args.method == "cross_layer_ablation_pair":
+        return f"qwen2_5_3b_cross_layer70_two_stage_ablations_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
 
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
     if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
-                       "cross_layer_pooled_stage3"):
+                       "cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
         config["cross_layer_stage1_retention"] = 0.70
-    if args.method == "cross_layer_stage2_only":
+    if args.method == "cross_layer_ablation_pair":
+        config["paired_methods"] = ["cross_layer_stage2_only",
+                                    "cross_layer_pooled_stage3"]
+        config["prefills_per_example"] = 1
+        config["stage1_passes_per_example"] = 1
+    if args.method in ("cross_layer_stage2_only", "cross_layer_ablation_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
     if args.method == "attention_rank":
         config.pop("method", None)
@@ -219,7 +227,7 @@ def config_for(args):
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
     if args.method not in ("cross_head_snapkv", "cross_layer_cross_head",
-                           "cross_layer_stage2_only"):
+                           "cross_layer_stage2_only", "cross_layer_ablation_pair"):
         for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
                      "cross_head_candidate_multiplier"):
             config.pop(name, None)
