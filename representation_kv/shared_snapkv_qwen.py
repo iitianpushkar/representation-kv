@@ -38,7 +38,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  candidate_multiplier: float = 1.20,
                  pyramid_beta: float = 4.0):
         if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
-                          "cross_head_only", "global_raw_topk", "cross_head_pyramid",
+                          "cross_head_only", "global_raw_topk", "random_global_topk",
+                          "cross_head_pyramid",
                           "cross_layer_cross_head", "cross_layer_stage2_only",
                           "cross_layer_pooled_stage3"):
             raise ValueError(f"Unsupported shared-prefill method: {method}")
@@ -57,13 +58,20 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         self._values: list[torch.Tensor] = []
         self._scores: list[torch.Tensor] = []
         self._queries: list[torch.Tensor] = []
+        self._random_seed = 0
 
     def _store_prefill(self, layer, query, key, value, scale, groups):
         if layer != len(self._keys):
             raise RuntimeError("Expected transformer layers in forward order")
         self._keys.append(key)
         self._values.append(value)
-        if self.method == "cross_layer_pooled_stage3":
+        if self.method == "random_global_topk":
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(self._random_seed + layer)
+            prefix = max(key.shape[2] - min(self.window, key.shape[2]), 0)
+            self._scores.append(torch.rand((key.shape[1], prefix),
+                                           generator=generator).to(key.device))
+        elif self.method == "cross_layer_pooled_stage3":
             self._queries.append(query[:, :, -min(self.window, key.shape[2]):].contiguous())
             self._scores.append(snapkv_scores(
                 query, key, self.window, 1, scale, groups))
@@ -75,7 +83,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                    attention_mask, past_key_values=None, cache_position=None,
                    **kwargs):
         if self.phase == "decode" and self.method in (
-                "cross_head_snapkv", "cross_head_only", "global_raw_topk", "cross_head_pyramid",
+                "cross_head_snapkv", "cross_head_only", "global_raw_topk",
+                "random_global_topk", "cross_head_pyramid",
                 "cross_layer_cross_head",
                 "cross_layer_stage2_only"):
             return CrossHeadSnapKVQwen._attention(
@@ -88,10 +97,11 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
             **kwargs)
 
     @torch.inference_mode()
-    def prefill(self, input_ids: torch.Tensor) -> SnapKVPrefill:
+    def prefill(self, input_ids: torch.Tensor, random_seed: int = 0) -> SnapKVPrefill:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
             raise ValueError("Expected input_ids [1, nonempty_prompt]")
         self._keys, self._values, self._scores, self._queries = [], [], [], []
+        self._random_seed = random_seed
         device = input_ids.device
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -158,6 +168,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if self.method in ("cross_head_snapkv", "cross_head_only", "global_raw_topk",
+                           "random_global_topk",
                            "cross_head_pyramid", "cross_layer_cross_head",
                            "cross_layer_stage2_only"):
             layer_counts = (pyramid_all_layer_counts(
@@ -168,10 +179,12 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 len(snapshot.keys), ratio, self.window,
                 self.low, self.high, self.closeness,
                 1.0 if self.method in ("cross_head_only", "cross_head_pyramid",
-                                       "cross_layer_stage2_only", "global_raw_topk")
+                                       "cross_layer_stage2_only", "global_raw_topk",
+                                       "random_global_topk")
                 else self.candidate_multiplier,
                 layer_historical_counts=layer_counts,
                 selection_rule=("global_raw_topk" if self.method == "global_raw_topk"
+                                else "random_global_topk" if self.method == "random_global_topk"
                                 else "percentile"))
         else:
             cache = SnapKVCache(len(snapshot.keys), ratio,

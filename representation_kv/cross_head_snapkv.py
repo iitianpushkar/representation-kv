@@ -141,7 +141,7 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.high = high
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
-        if selection_rule not in ("percentile", "global_raw_topk"):
+        if selection_rule not in ("percentile", "global_raw_topk", "random_global_topk"):
             raise ValueError("Unknown cross-head selection rule")
         self.selection_rule = selection_rule
         if layer_historical_counts is not None and (
@@ -173,11 +173,11 @@ class CrossHeadSnapKVCache(RetainedCache):
         heads = key.shape[1]
         if heads != 2:
             raise ValueError("This experiment requires exactly two KV heads")
-        if self.selection_rule == "global_raw_topk":
+        if self.selection_rule in ("global_raw_topk", "random_global_topk"):
             observed = min(self.window, length)
             prefix = length - observed
             if scores.shape != (heads, prefix) or stage1_mask is not None:
-                raise ValueError("Global raw Top-K requires all historical scores")
+                raise ValueError("Global Top-K requires scores for all historical entries")
             selected_prefix = select_global_raw_topk(scores, self.ratio)
             selected = torch.cat((selected_prefix, torch.ones(
                 (heads, observed), dtype=torch.bool, device=key.device)), dim=1)
@@ -287,6 +287,8 @@ class CrossHeadSnapKVCache(RetainedCache):
                 observation_window=self.window,
                 pooling_kernel=1,
                 selection_scope=("global_raw_head_token_topk" if self.selection_rule == "global_raw_topk"
+                                 else "global_random_head_token_topk"
+                                 if self.selection_rule == "random_global_topk"
                                  else "position_aligned_cross_head_then_per_head"),
                 low_percentile=self.low,
                 high_percentile=self.high,

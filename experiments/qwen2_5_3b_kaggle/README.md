@@ -1,5 +1,17 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Random global Top-K over historical KV entries
+
+Import [`random_global_topk_2wikimqa_2gpu_kaggle.ipynb`](random_global_topk_2wikimqa_2gpu_kaggle.ipynb)
+to run a seeded random-selection control on the same 200 LongBench
+2WikiMultihopQA examples and seven ratios as the global raw-score experiment.
+Each layer draws one uniform priority for every KV-head × historical-position
+entry and retains the highest `heads × ceil(ratio × historical_positions)`.
+The latest 32 positions remain protected in every head. The draw is fixed per
+example and layer and shared across ratios, so selected sets are nested.
+No attention-vote score pass is used for the selection. The total retained
+KV count matches the direct cross-head, SnapKV, and raw global Top-K runs.
+
 ## Global raw-score Top-K over all historical KV entries
 
 Import [`global_raw_topk_2wikimqa_2gpu_kaggle.ipynb`](global_raw_topk_2wikimqa_2gpu_kaggle.ipynb)

@@ -39,7 +39,7 @@ RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
-           "global_raw_topk",
+           "global_raw_topk", "random_global_topk",
            "cross_head_pyramid",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
@@ -55,7 +55,8 @@ def parse_args():
 
 
 def ratios_for(args):
-    if args.method in ("direct_cross_snapkv_pair", "global_raw_topk"):
+    if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
+                       "random_global_topk"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
@@ -63,6 +64,8 @@ def ratios_for(args):
 def verify_shared_args(args):
     if args.method not in METHODS or tuple(args.ratios) != ratios_for(args):
         raise ValueError(f"This method requires ratios {ratios_for(args)}")
+    if args.method == "random_global_topk" and args.random_seed < 0:
+        raise ValueError("--random-seed must be nonnegative")
     if args.method in ("cross_layer_pyramid", "cross_head_pyramid") and (
             args.kernel != 1 or args.pyramid_beta < 1):
         raise ValueError("The pyramid experiment requires no pooling and beta >= 1")
@@ -178,7 +181,12 @@ def run_worker(args, root, worker):
         log.info("EXAMPLE_START worker=%d index=%d prompt_tokens=%d pending=%s",
                  worker, index, input_ids.shape[1],
                  [f"{label or args.method}:{name}" for label, _, name in pending])
-        snapshot = prefiller.prefill(input_ids)
+        if args.method == "random_global_topk":
+            snapshot = prefiller.prefill(
+                input_ids,
+                random_seed=args.random_seed + index * model.config.num_hidden_layers)
+        else:
+            snapshot = prefiller.prefill(input_ids)
         if direct_pair:
             pooled = [F.avg_pool1d(scores.unsqueeze(0),
                                    kernel_size=args.snapkv_kernel, stride=1,
@@ -272,7 +280,8 @@ def main():
             model, tokenizer = load_model(args.model_path)
             args.tasks = [args.task]
             baseline_args = argparse.Namespace(**vars(args))
-            if args.method in ("direct_cross_snapkv_pair", "global_raw_topk"):
+            if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
+                               "random_global_topk"):
                 baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
                                 compressor_factory=compressor_factory(baseline_args))

@@ -53,7 +53,8 @@ def make_parser():
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--method", choices=("attention_rank", "snapkv",
                                              "snapkv_no_pool", "cross_head_snapkv",
-                                             "cross_head_only", "global_raw_topk", "cross_head_pyramid",
+                                             "cross_head_only", "global_raw_topk",
+                                             "random_global_topk", "cross_head_pyramid",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
@@ -66,6 +67,8 @@ def make_parser():
                         help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--snapkv-kernel", type=int, default=5,
                         help="Odd-width average pooling kernel for SnapKV")
+    parser.add_argument("--random-seed", type=int, default=12345,
+                        help="Base seed for global random KV selection")
     parser.add_argument("--pyramid-beta", type=float, default=4.0,
                         help="PyramidKV arithmetic layer-budget slope")
     parser.add_argument("--cross-head-low", type=float, default=0.30)
@@ -209,6 +212,8 @@ def output_name(args):
         return f"qwen2_5_3b_cross_head_only_{args.task}"
     if args.method == "global_raw_topk":
         return f"qwen2_5_3b_global_raw_topk_{args.task}"
+    if args.method == "random_global_topk":
+        return f"qwen2_5_3b_random_global_topk_{args.task}"
     if args.method == "cross_head_pyramid":
         return f"qwen2_5_3b_cross_head_pyramid_{args.task}"
     if args.method == "cross_layer_cross_head":
@@ -228,6 +233,8 @@ def output_name(args):
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    if args.method != "random_global_topk":
+        config.pop("random_seed", None)
     if args.method not in ("cross_layer_pyramid", "cross_head_pyramid"):
         config.pop("pyramid_beta", None)
     if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
@@ -249,7 +256,8 @@ def config_for(args):
     if args.method == "cross_head_pyramid":
         config["pyramid_budget_scope"] = "historical_prefix_all_layers"
         config["observation_window"] = "protected_per_kv_head_per_layer"
-    if args.method in ("cross_head_only", "global_raw_topk", "cross_head_pyramid",
+    if args.method in ("cross_head_only", "global_raw_topk", "random_global_topk",
+                       "cross_head_pyramid",
                        "cross_layer_stage2_only",
                        "cross_layer_ablation_pair", "direct_cross_snapkv_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
@@ -257,7 +265,7 @@ def config_for(args):
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
-                       "global_raw_topk",
+                       "global_raw_topk", "random_global_topk",
                        "cross_head_pyramid",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
@@ -295,7 +303,8 @@ def load_model(model_path: str):
 
 def main():
     args = parse_args()
-    if args.method.startswith("cross_layer_") or args.method == "global_raw_topk":
+    if args.method.startswith("cross_layer_") or args.method in (
+            "global_raw_topk", "random_global_topk"):
         raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for this method")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"
