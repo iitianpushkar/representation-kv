@@ -4,13 +4,15 @@
 
 Import [`cross_head_pyramid_2gpu_kaggle.ipynb`](cross_head_pyramid_2gpu_kaggle.ipynb)
 to run the direct cross-head method at only 10%, 5%, and 1% average historical
-retention per layer. PyramidKV's beta-4 arithmetic schedule distributes the
+retention per layer. Set `BETA` once in the setup cell (currently 2.0) to
+control PyramidKV's arithmetic schedule, which distributes the
 same total historical budget across all 36 layers. The cross-head decision
 fills each layer's combined two-head budget directly. Layer 0 participates
 in the pyramid, and the latest 32 prompt positions stay protected per head.
 There is no cross-layer token mask or subsequent within-head selection.
 One prefill per example serves all three ratios. Results go to
-`/kaggle/working/cross_head_pyramid_beta4_10_5_1/`.
+`/kaggle/working/cross_head_pyramid_beta2_10_5_1/` with the current setting;
+the folder name follows `BETA` automatically.
 
 ## Cross-layer Stage 1 with PyramidKV budgets
 
