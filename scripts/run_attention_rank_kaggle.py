@@ -58,6 +58,7 @@ def make_parser():
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
                                              "cross_layer_ablation_pair",
+                                             "direct_cross_snapkv_pair",
                                              "cross_layer_pyramid"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
@@ -216,6 +217,8 @@ def output_name(args):
         return f"qwen2_5_3b_cross_layer70_pooled_stage3_{args.task}"
     if args.method == "cross_layer_ablation_pair":
         return f"qwen2_5_3b_cross_layer70_two_stage_ablations_{args.task}"
+    if args.method == "direct_cross_snapkv_pair":
+        return f"qwen2_5_3b_direct_cross_snapkv_{args.task}"
     if args.method == "cross_layer_pyramid":
         return f"qwen2_5_3b_cross_layer_pyramid_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
@@ -233,6 +236,10 @@ def config_for(args):
                                     "cross_layer_pooled_stage3"]
         config["prefills_per_example"] = 1
         config["stage1_passes_per_example"] = 1
+    if args.method == "direct_cross_snapkv_pair":
+        config["paired_methods"] = ["cross_head_only", "snapkv"]
+        config["prefills_per_example"] = 1
+        config["score_passes_per_example"] = 1
     if args.method == "cross_layer_pyramid":
         config["pyramid_budget_scope"] = "historical_prefix_layers_1_to_35"
         config["layer_zero"] = "full"
@@ -242,7 +249,7 @@ def config_for(args):
         config["observation_window"] = "protected_per_kv_head_per_layer"
     if args.method in ("cross_head_only", "cross_head_pyramid",
                        "cross_layer_stage2_only",
-                       "cross_layer_ablation_pair"):
+                       "cross_layer_ablation_pair", "direct_cross_snapkv_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
     if args.method == "attention_rank":
         config.pop("method", None)
@@ -256,7 +263,8 @@ def config_for(args):
     if args.method not in ("cross_head_snapkv", "cross_head_only",
                            "cross_head_pyramid",
                            "cross_layer_cross_head",
-                           "cross_layer_stage2_only", "cross_layer_ablation_pair"):
+                           "cross_layer_stage2_only", "cross_layer_ablation_pair",
+                           "direct_cross_snapkv_pair"):
         for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
                      "cross_head_candidate_multiplier"):
             config.pop(name, None)

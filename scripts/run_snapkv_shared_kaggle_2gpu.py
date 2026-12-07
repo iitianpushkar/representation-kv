@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 import torch
+import torch.nn.functional as F
 
 from representation_kv.chunked_attention import CHUNK_SIZE_ENV
 from representation_kv.attention_rank_qwen import SharedPrefillAttentionRankQwen
@@ -36,12 +37,14 @@ from score_longbench import score_condition
 
 RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
+PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "cross_head_pyramid",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
-           "cross_layer_pyramid")
+           "cross_layer_pyramid", "direct_cross_snapkv_pair")
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
+DIRECT_PAIR_LABELS = ("cross_head_only", "snapkv")
 
 
 def parse_args():
@@ -51,6 +54,8 @@ def parse_args():
 
 
 def ratios_for(args):
+    if args.method == "direct_cross_snapkv_pair":
+        return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
 
@@ -118,7 +123,17 @@ def run_worker(args, root, worker):
         model, tokenizer = load_model(args.model_path)
         fcntl.flock(lock, fcntl.LOCK_UN)
     paired = args.method == "cross_layer_ablation_pair"
-    if paired:
+    direct_pair = args.method == "direct_cross_snapkv_pair"
+    if direct_pair:
+        prefiller = SharedPrefillSnapKVQwen(model, "cross_head_only", args.window, 1,
+                                           args.cross_head_low, args.cross_head_high,
+                                           args.cross_head_closeness, 1.0)
+        decoders = {
+            "cross_head_only": prefiller,
+            "snapkv": SharedPrefillSnapKVQwen(model, "snapkv", args.window,
+                                              args.snapkv_kernel),
+        }
+    elif paired:
         pooled = SharedPrefillSnapKVQwen(
             model, "cross_layer_pooled_stage3", args.window, args.snapkv_kernel)
         stage2 = SharedPrefillSnapKVQwen(
@@ -163,7 +178,14 @@ def run_worker(args, root, worker):
                  worker, index, input_ids.shape[1],
                  [f"{label or args.method}:{name}" for label, _, name in pending])
         snapshot = prefiller.prefill(input_ids)
-        if paired:
+        if direct_pair:
+            pooled = [F.avg_pool1d(scores.unsqueeze(0),
+                                   kernel_size=args.snapkv_kernel, stride=1,
+                                   padding=args.snapkv_kernel // 2)[0]
+                      for scores in snapshot.scores]
+            snapshots = {"cross_head_only": snapshot,
+                         "snapkv": replace(snapshot, scores=pooled)}
+        elif paired:
             assert snapshot.raw_scores is not None
             snapshots = {PAIRED_LABELS[0]: replace(snapshot, scores=snapshot.raw_scores),
                          PAIRED_LABELS[1]: snapshot}
@@ -202,7 +224,9 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
-    labels = PAIRED_LABELS if args.method == "cross_layer_ablation_pair" else (None,)
+    labels = (DIRECT_PAIR_LABELS if args.method == "direct_cross_snapkv_pair"
+              else PAIRED_LABELS if args.method == "cross_layer_ablation_pair"
+              else (None,))
     for label in labels:
         method_root = root / label if label else root
         for name in names:
@@ -246,8 +270,11 @@ def main():
             configure_logging(root / "baseline.log")
             model, tokenizer = load_model(args.model_path)
             args.tasks = [args.task]
+            baseline_args = argparse.Namespace(**vars(args))
+            if args.method == "direct_cross_snapkv_pair":
+                baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
-                                compressor_factory=compressor_factory(args))
+                                compressor_factory=compressor_factory(baseline_args))
         return
 
     args = parse_args()
@@ -276,8 +303,9 @@ def main():
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
         "ratios_per_example": [ratio_name(ratio) for ratio in ratios_for(args)],
-        "methods_per_example": list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
-                               else [args.method],
+        "methods_per_example": (list(DIRECT_PAIR_LABELS) if args.method == "direct_cross_snapkv_pair"
+                                else list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
+                                else [args.method]),
         "prefills_per_example": 1,
         "stage1_passes_per_example": 1 if args.method == "cross_layer_ablation_pair"
                                       else None,

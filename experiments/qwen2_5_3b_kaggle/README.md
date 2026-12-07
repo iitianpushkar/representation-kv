@@ -1,5 +1,17 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Direct cross-head versus SnapKV on 2WikiMultihopQA
+
+Import [`direct_cross_vs_snapkv_2wikimqa_2gpu_kaggle.ipynb`](direct_cross_vs_snapkv_2wikimqa_2gpu_kaggle.ipynb)
+to compare direct cross-head selection with original width-5 pooled SnapKV on
+the 200 staged LongBench 2WikiMultihopQA examples. It runs 70%, 50%, 30%,
+20%, 10%, 5%, and 1% historical retention with a protected 32-token window,
+32,768-token context, and 32-token answer limit. Both methods and all ratios
+reuse one full model prefill and unpooled attention score pass per example.
+The paired runner pools those scores for SnapKV and leaves them unpooled for
+direct cross-head selection. Two T4 workers split the examples; each method
+gets its own result directory under the common output root.
+
 ## Direct cross-head selection with PyramidKV budgets
 
 Import [`cross_head_pyramid_2gpu_kaggle.ipynb`](cross_head_pyramid_2gpu_kaggle.ipynb)
