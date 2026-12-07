@@ -117,7 +117,8 @@ class CrossHeadSnapKVCache(RetainedCache):
 
     def __init__(self, layers: int, ratio: float, window: int = 32,
                  low: float = 0.30, high: float = 0.70,
-                 closeness: float = 0.15, candidate_multiplier: float = 1.20):
+                 closeness: float = 0.15, candidate_multiplier: float = 1.20,
+                 layer_historical_counts: list[int] | None = None):
         super().__init__(layers, ratio)
         if window < 1:
             raise ValueError("window must be positive")
@@ -126,6 +127,11 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.high = high
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
+        if layer_historical_counts is not None and (
+                len(layer_historical_counts) != layers or
+                any(count < 0 for count in layer_historical_counts)):
+            raise ValueError("Expected one nonnegative historical budget per layer")
+        self.layer_historical_counts = layer_historical_counts
         self.candidate_trace: list[torch.Tensor] = []
         self.cross_layer_trace: list[torch.Tensor] = []
         self.score_trace: list[torch.Tensor] = []
@@ -161,7 +167,9 @@ class CrossHeadSnapKVCache(RetainedCache):
         allowed = torch.nonzero(stage1_mask, as_tuple=False).flatten()
         candidates_small, selected_small, percentiles_small = select_cross_head(
             scores.index_select(1, allowed), self.ratio,
-            final_budget_per_head=math.ceil(self.ratio * prefix),
+            final_budget_per_head=(self.layer_historical_counts[layer]
+                                   if self.layer_historical_counts is not None
+                                   else math.ceil(self.ratio * prefix)),
             low=self.low, high=self.high,
             closeness=self.closeness,
             candidate_multiplier=self.candidate_multiplier,

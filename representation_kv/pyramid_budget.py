@@ -13,13 +13,32 @@ def pyramid_historical_counts(prefix: int, layers: int, ratio: float,
     The protected observation window is excluded from ``prefix`` and added
     separately to every layer. The requested ratio applies to layers 1..L-1.
     """
-    if prefix < 0 or layers < 2 or not 0 < ratio <= 1 or beta < 1:
+    if (prefix < 0 or layers < 2 or not 0 < ratio <= 1 or
+            not math.isfinite(ratio) or beta < 1 or not math.isfinite(beta)):
         raise ValueError("Invalid pyramid budget parameters")
     count = layers - 1
+    return [prefix, *_pyramid_counts(prefix, count, ratio, beta)]
+
+
+def pyramid_all_layer_counts(prefix: int, layers: int, ratio: float,
+                             beta: float = 4.0) -> list[int]:
+    """Spread the average historical budget across every layer, including 0.
+
+    This matches direct cross-head selection, which compresses layer 0 too.
+    The protected observation window is added separately to every KV head.
+    """
+    if (prefix < 0 or layers < 1 or not 0 < ratio <= 1 or
+            not math.isfinite(ratio) or beta < 1 or not math.isfinite(beta)):
+        raise ValueError("Invalid pyramid budget parameters")
+    return _pyramid_counts(prefix, layers, ratio, beta)
+
+
+def _pyramid_counts(prefix: int, count: int, ratio: float,
+                    beta: float) -> list[int]:
     total = min(count * prefix, int((Decimal(str(ratio)) * count * prefix)
                                     .to_integral_value(rounding=ROUND_CEILING)))
     if total == 0 or total == count * prefix:
-        return [prefix] + [total // count] * count
+        return [total // count] * count
 
     # PyramidKV's endpoints relative to the mean are 2-1/beta and 1/beta.
     weights = ([1.0] if count == 1 else [
@@ -27,6 +46,8 @@ def pyramid_historical_counts(prefix: int, layers: int, ratio: float,
         for i in range(count)
     ])
     low, high = 0.0, float(total)
+    while sum(min(prefix, high * weight) for weight in weights) < total:
+        high *= 2
     for _ in range(80):
         mid = (low + high) / 2
         if sum(min(prefix, mid * weight) for weight in weights) < total:
@@ -45,4 +66,4 @@ def pyramid_historical_counts(prefix: int, layers: int, ratio: float,
             remainder -= 1
     if remainder != 0 or sum(integers) != total:
         raise RuntimeError("Could not allocate exact pyramid budget")
-    return [prefix, *integers]
+    return integers

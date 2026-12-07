@@ -37,6 +37,7 @@ from score_longbench import score_condition
 RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
+           "cross_head_pyramid",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
            "cross_layer_pyramid")
@@ -56,7 +57,8 @@ def ratios_for(args):
 def verify_shared_args(args):
     if args.method not in METHODS or tuple(args.ratios) != ratios_for(args):
         raise ValueError(f"This method requires ratios {ratios_for(args)}")
-    if args.method == "cross_layer_pyramid" and (args.kernel != 1 or args.pyramid_beta < 1):
+    if args.method in ("cross_layer_pyramid", "cross_head_pyramid") and (
+            args.kernel != 1 or args.pyramid_beta < 1):
         raise ValueError("The pyramid experiment requires no pooling and beta >= 1")
     if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair") \
             and args.snapkv_kernel != 5:
@@ -131,7 +133,8 @@ def run_worker(args, root, worker):
             if args.method == "cross_layer_pyramid" else SharedPrefillSnapKVQwen(
                 model, args.method, args.window, args.snapkv_kernel,
                 args.cross_head_low, args.cross_head_high,
-                args.cross_head_closeness, args.cross_head_candidate_multiplier))
+                args.cross_head_closeness, args.cross_head_candidate_multiplier,
+                args.pyramid_beta))
         decoders = {None: prefiller}
     prompts, maximums = task_configs(args.longbench_code)
     max_new = args.max_new_tokens or maximums[args.task]

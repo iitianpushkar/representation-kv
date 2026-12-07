@@ -10,6 +10,7 @@ import torch
 from .cross_head_snapkv import CrossHeadSnapKVCache
 from .cross_head_snapkv_qwen import CrossHeadSnapKVQwen
 from .cross_layer_stage1 import cross_layer_stage1
+from .pyramid_budget import pyramid_all_layer_counts
 from .qwen import GenerationResult, _sync
 from .snapkv import SnapKVCache, snapkv_scores
 from .snapkv_qwen import SnapKVQwen
@@ -34,9 +35,10 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
     def __init__(self, model: torch.nn.Module, method: str, window: int = 32,
                  snapkv_kernel: int = 5, low: float = 0.30,
                  high: float = 0.70, closeness: float = 0.15,
-                 candidate_multiplier: float = 1.20):
+                 candidate_multiplier: float = 1.20,
+                 pyramid_beta: float = 4.0):
         if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
-                          "cross_head_only",
+                          "cross_head_only", "cross_head_pyramid",
                           "cross_layer_cross_head", "cross_layer_stage2_only",
                           "cross_layer_pooled_stage3"):
             raise ValueError(f"Unsupported shared-prefill method: {method}")
@@ -50,6 +52,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         self.high = high
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
+        self.pyramid_beta = pyramid_beta
         self._keys: list[torch.Tensor] = []
         self._values: list[torch.Tensor] = []
         self._scores: list[torch.Tensor] = []
@@ -72,7 +75,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                    attention_mask, past_key_values=None, cache_position=None,
                    **kwargs):
         if self.phase == "decode" and self.method in (
-                "cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
+                "cross_head_snapkv", "cross_head_only", "cross_head_pyramid",
+                "cross_layer_cross_head",
                 "cross_layer_stage2_only"):
             return CrossHeadSnapKVQwen._attention(
                 self, module, hidden_states, position_embeddings, attention_mask,
@@ -153,13 +157,20 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                      max_new_tokens: int, eos_token_id: int | None) -> GenerationResult:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
-        if self.method in ("cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
+        if self.method in ("cross_head_snapkv", "cross_head_only",
+                           "cross_head_pyramid", "cross_layer_cross_head",
                            "cross_layer_stage2_only"):
+            layer_counts = (pyramid_all_layer_counts(
+                max(snapshot.prompt_tokens - self.window, 0),
+                len(snapshot.keys), ratio, self.pyramid_beta)
+                if self.method == "cross_head_pyramid" else None)
             cache = CrossHeadSnapKVCache(
                 len(snapshot.keys), ratio, self.window,
                 self.low, self.high, self.closeness,
-                1.0 if self.method in ("cross_head_only", "cross_layer_stage2_only")
-                else self.candidate_multiplier)
+                1.0 if self.method in ("cross_head_only", "cross_head_pyramid",
+                                       "cross_layer_stage2_only")
+                else self.candidate_multiplier,
+                layer_historical_counts=layer_counts)
         else:
             cache = SnapKVCache(len(snapshot.keys), ratio,
                                 self.window, self.scoring_kernel)

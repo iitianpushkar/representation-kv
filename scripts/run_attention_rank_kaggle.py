@@ -53,7 +53,7 @@ def make_parser():
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--method", choices=("attention_rank", "snapkv",
                                              "snapkv_no_pool", "cross_head_snapkv",
-                                             "cross_head_only",
+                                             "cross_head_only", "cross_head_pyramid",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
@@ -181,12 +181,14 @@ def compressor_factory(args):
             model, ratio, args.window, args.snapkv_kernel)
     if args.method == "snapkv_no_pool":
         return lambda model, ratio: SnapKVQwen(model, ratio, args.window, 1)
-    if args.method in ("cross_head_snapkv", "cross_head_only", "cross_layer_cross_head",
+    if args.method in ("cross_head_snapkv", "cross_head_only",
+                       "cross_head_pyramid", "cross_layer_cross_head",
                        "cross_layer_stage2_only"):
         return lambda model, ratio: CrossHeadSnapKVQwen(
             model, ratio, args.window, args.cross_head_low,
             args.cross_head_high, args.cross_head_closeness,
-            1.0 if args.method in ("cross_head_only", "cross_layer_stage2_only")
+            1.0 if args.method in ("cross_head_only", "cross_head_pyramid",
+                                   "cross_layer_stage2_only")
             else args.cross_head_candidate_multiplier)
     if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
         return lambda model, ratio: SnapKVQwen(
@@ -204,6 +206,8 @@ def output_name(args):
         return f"qwen2_5_3b_cross_head_snapkv_{args.task}"
     if args.method == "cross_head_only":
         return f"qwen2_5_3b_cross_head_only_{args.task}"
+    if args.method == "cross_head_pyramid":
+        return f"qwen2_5_3b_cross_head_pyramid_{args.task}"
     if args.method == "cross_layer_cross_head":
         return f"qwen2_5_3b_cross_layer70_cross_head_{args.task}"
     if args.method == "cross_layer_stage2_only":
@@ -219,7 +223,7 @@ def output_name(args):
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
-    if args.method != "cross_layer_pyramid":
+    if args.method not in ("cross_layer_pyramid", "cross_head_pyramid"):
         config.pop("pyramid_beta", None)
     if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
                        "cross_layer_pooled_stage3", "cross_layer_ablation_pair"):
@@ -233,18 +237,24 @@ def config_for(args):
         config["pyramid_budget_scope"] = "historical_prefix_layers_1_to_35"
         config["layer_zero"] = "full"
         config["observation_window"] = "protected_per_layer"
-    if args.method in ("cross_head_only", "cross_layer_stage2_only",
+    if args.method == "cross_head_pyramid":
+        config["pyramid_budget_scope"] = "historical_prefix_all_layers"
+        config["observation_window"] = "protected_per_kv_head_per_layer"
+    if args.method in ("cross_head_only", "cross_head_pyramid",
+                       "cross_layer_stage2_only",
                        "cross_layer_ablation_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
     if args.method == "attention_rank":
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
+                       "cross_head_pyramid",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
     if args.method == "cross_layer_pyramid":
         config.pop("snapkv_kernel", None)
     if args.method not in ("cross_head_snapkv", "cross_head_only",
+                           "cross_head_pyramid",
                            "cross_layer_cross_head",
                            "cross_layer_stage2_only", "cross_layer_ablation_pair"):
         for name in ("cross_head_low", "cross_head_high", "cross_head_closeness",
