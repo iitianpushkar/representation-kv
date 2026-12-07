@@ -27,6 +27,19 @@ def score_percentiles(scores: torch.Tensor) -> torch.Tensor:
     return ranks
 
 
+def select_global_raw_topk(scores: torch.Tensor, ratio: float) -> torch.Tensor:
+    """Select the highest raw head-position scores under one layer budget."""
+    if scores.ndim != 2 or scores.shape[0] < 1 or not 0 < ratio <= 1:
+        raise ValueError("Expected [heads, positions] scores and a ratio in (0, 1]")
+    heads, length = scores.shape
+    budget = heads * math.ceil(ratio * length)
+    selected = torch.zeros_like(scores, dtype=torch.bool)
+    if budget:
+        order = torch.argsort(scores.flatten(), descending=True, stable=True)
+        selected.view(-1)[order[:budget]] = True
+    return selected
+
+
 def select_cross_head(
     scores: torch.Tensor, ratio: float, *, low: float = 0.30,
     high: float = 0.70, closeness: float = 0.15,
@@ -118,7 +131,8 @@ class CrossHeadSnapKVCache(RetainedCache):
     def __init__(self, layers: int, ratio: float, window: int = 32,
                  low: float = 0.30, high: float = 0.70,
                  closeness: float = 0.15, candidate_multiplier: float = 1.20,
-                 layer_historical_counts: list[int] | None = None):
+                 layer_historical_counts: list[int] | None = None,
+                 selection_rule: str = "percentile"):
         super().__init__(layers, ratio)
         if window < 1:
             raise ValueError("window must be positive")
@@ -127,6 +141,9 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.high = high
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
+        if selection_rule not in ("percentile", "global_raw_topk"):
+            raise ValueError("Unknown cross-head selection rule")
+        self.selection_rule = selection_rule
         if layer_historical_counts is not None and (
                 len(layer_historical_counts) != layers or
                 any(count < 0 for count in layer_historical_counts)):
@@ -156,6 +173,31 @@ class CrossHeadSnapKVCache(RetainedCache):
         heads = key.shape[1]
         if heads != 2:
             raise ValueError("This experiment requires exactly two KV heads")
+        if self.selection_rule == "global_raw_topk":
+            observed = min(self.window, length)
+            prefix = length - observed
+            if scores.shape != (heads, prefix) or stage1_mask is not None:
+                raise ValueError("Global raw Top-K requires all historical scores")
+            selected_prefix = select_global_raw_topk(scores, self.ratio)
+            selected = torch.cat((selected_prefix, torch.ones(
+                (heads, observed), dtype=torch.bool, device=key.device)), dim=1)
+            self.cross_layer_trace.append(torch.ones(length, dtype=torch.bool).cpu())
+            self.candidate_trace.append(selected.cpu())
+            self.prefill_selected.append(selected.cpu())
+            full_scores = torch.cat((scores, torch.full(
+                (heads, observed), float("nan"), device=key.device)), dim=1)
+            self.score_trace.append(full_scores.cpu())
+            self.percentile_trace.append(torch.full_like(full_scores, float("nan")).cpu())
+            positions = [torch.nonzero(selected[h], as_tuple=False).flatten()
+                         for h in range(heads)]
+            self.layers[layer] = HeadLayerKV(
+                [key[:, h:h + 1].index_select(2, positions[h]).contiguous()
+                 for h in range(heads)],
+                [value[:, h:h + 1].index_select(2, positions[h]).contiguous()
+                 for h in range(heads)],
+                positions,
+            )
+            return
         observed = min(self.window, length)
         prefix = length - observed
         if scores.shape != (heads, prefix):
@@ -244,7 +286,8 @@ class CrossHeadSnapKVCache(RetainedCache):
                                            self.prompt_tokens + len(self.decode_selected[0])),
                 observation_window=self.window,
                 pooling_kernel=1,
-                selection_scope="position_aligned_cross_head_then_per_head",
+                selection_scope=("global_raw_head_token_topk" if self.selection_rule == "global_raw_topk"
+                                 else "position_aligned_cross_head_then_per_head"),
                 low_percentile=self.low,
                 high_percentile=self.high,
                 closeness=self.closeness,

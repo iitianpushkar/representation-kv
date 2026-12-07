@@ -39,6 +39,7 @@ RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
+           "global_raw_topk",
            "cross_head_pyramid",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
@@ -54,7 +55,7 @@ def parse_args():
 
 
 def ratios_for(args):
-    if args.method == "direct_cross_snapkv_pair":
+    if args.method in ("direct_cross_snapkv_pair", "global_raw_topk"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
@@ -271,7 +272,7 @@ def main():
             model, tokenizer = load_model(args.model_path)
             args.tasks = [args.task]
             baseline_args = argparse.Namespace(**vars(args))
-            if args.method == "direct_cross_snapkv_pair":
+            if args.method in ("direct_cross_snapkv_pair", "global_raw_topk"):
                 baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
                                 compressor_factory=compressor_factory(baseline_args))

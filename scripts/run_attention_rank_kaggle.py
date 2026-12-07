@@ -53,7 +53,7 @@ def make_parser():
     parser.add_argument("--ratios", nargs="+", type=float, default=list(DEFAULT_RATIOS))
     parser.add_argument("--method", choices=("attention_rank", "snapkv",
                                              "snapkv_no_pool", "cross_head_snapkv",
-                                             "cross_head_only", "cross_head_pyramid",
+                                             "cross_head_only", "global_raw_topk", "cross_head_pyramid",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
                                              "cross_layer_pooled_stage3",
@@ -207,6 +207,8 @@ def output_name(args):
         return f"qwen2_5_3b_cross_head_snapkv_{args.task}"
     if args.method == "cross_head_only":
         return f"qwen2_5_3b_cross_head_only_{args.task}"
+    if args.method == "global_raw_topk":
+        return f"qwen2_5_3b_global_raw_topk_{args.task}"
     if args.method == "cross_head_pyramid":
         return f"qwen2_5_3b_cross_head_pyramid_{args.task}"
     if args.method == "cross_layer_cross_head":
@@ -247,7 +249,7 @@ def config_for(args):
     if args.method == "cross_head_pyramid":
         config["pyramid_budget_scope"] = "historical_prefix_all_layers"
         config["observation_window"] = "protected_per_kv_head_per_layer"
-    if args.method in ("cross_head_only", "cross_head_pyramid",
+    if args.method in ("cross_head_only", "global_raw_topk", "cross_head_pyramid",
                        "cross_layer_stage2_only",
                        "cross_layer_ablation_pair", "direct_cross_snapkv_pair"):
         config["cross_head_candidate_multiplier"] = 1.0
@@ -255,6 +257,7 @@ def config_for(args):
         config.pop("method", None)
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
+                       "global_raw_topk",
                        "cross_head_pyramid",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
@@ -292,8 +295,8 @@ def load_model(model_path: str):
 
 def main():
     args = parse_args()
-    if args.method.startswith("cross_layer_"):
-        raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for cross-layer methods")
+    if args.method.startswith("cross_layer_") or args.method == "global_raw_topk":
+        raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for this method")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"
     root = Path(args.output_dir).expanduser().resolve()

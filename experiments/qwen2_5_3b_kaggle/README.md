@@ -1,5 +1,16 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Global raw-score Top-K over all historical KV entries
+
+Import [`global_raw_topk_2wikimqa_2gpu_kaggle.ipynb`](global_raw_topk_2wikimqa_2gpu_kaggle.ipynb)
+to run a 2WikiMultihopQA experiment that ranks all head × historical-position
+KV entries within each layer by their unpooled attention votes. It retains
+the highest `heads × ceil(ratio × historical_positions)` entries at 70%, 50%,
+30%, 20%, 10%, 5%, and 1%. The latest 32 prompt positions are excluded from
+Top-K and remain protected in every head.
+One prefill and score pass per example serves all ratios. The total retained
+KV count matches the earlier methods at each ratio, though head counts differ.
+
 ## Direct cross-head versus SnapKV on 2WikiMultihopQA
 
 Import [`direct_cross_vs_snapkv_2wikimqa_2gpu_kaggle.ipynb`](direct_cross_vs_snapkv_2wikimqa_2gpu_kaggle.ipynb)
