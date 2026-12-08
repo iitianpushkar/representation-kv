@@ -1,5 +1,21 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Progressive cross-head rank selection on HotpotQA
+
+Import [`progressive_cross_head_hotpotqa_2gpu_kaggle.ipynb`](progressive_cross_head_hotpotqa_2gpu_kaggle.ipynb)
+to run the new method on all 200 HotpotQA examples with two T4 workers. One
+full prefill and unpooled attention-vote pass per example serves 70%, 50%,
+30%, 20%, 10%, 5%, and 1% historical-retention conditions. Within each head,
+historical scores become percentiles; at each position, heads are ranked by
+percentile, then raw score, then head index. Complete cross-head ranks are
+retained first. A partial rank is split across heads using proportional
+largest-remainder quotas, then filled with each head's highest raw-score
+candidates. The historical KV-entry budget is `floor(ratio * heads * prefix)`
+in every layer. The latest 32 prompt positions stay protected in every head,
+outside that budget. Generated K/V entries are appended during decoding.
+The notebook runs a CPU check, two-example GPU smoke test, full experiment,
+and result inspection. Score traces include the zero-based cross-head rank.
+
 ## Random global Top-K over historical KV entries
 
 Import [`random_global_topk_2wikimqa_2gpu_kaggle.ipynb`](random_global_topk_2wikimqa_2gpu_kaggle.ipynb)

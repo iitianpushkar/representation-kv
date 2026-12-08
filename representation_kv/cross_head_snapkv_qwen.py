@@ -43,7 +43,7 @@ class CrossHeadSnapKVQwen(SnapKVQwen):
         assert old is not None
         groups = module.num_key_value_groups
         outputs = []
-        for head in range(2):
+        for head in range(len(old.keys)):
             all_key = torch.cat((old.keys[head], key[:, head:head + 1]), dim=2)
             all_value = torch.cat((old.values[head], value[:, head:head + 1]), dim=2)
             outputs.append(chunked_sdpa(

@@ -40,6 +40,58 @@ def select_global_raw_topk(scores: torch.Tensor, ratio: float) -> torch.Tensor:
     return selected
 
 
+def select_progressive_cross_head(
+    scores: torch.Tensor, ratio: float, normalization: str = "percentile",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fill complete position-covering head ranks, then a proportional partial rank.
+
+    Percentiles rank positions within each head. At each position, equal
+    percentiles are ordered by raw score, then by original head index.
+    Returns the selection, normalized scores, and zero-based rank per entry.
+    """
+    if scores.ndim != 2 or scores.shape[0] < 1 or not 0 < ratio <= 1:
+        raise ValueError("Expected [heads, positions] scores and ratio in (0, 1]")
+    if normalization != "percentile":
+        raise ValueError(f"Unsupported cross-head normalization: {normalization}")
+    if not torch.isfinite(scores).all():
+        raise ValueError("Attention scores must be finite")
+    heads, width = scores.shape
+    percentiles = score_percentiles(scores)
+    selected = torch.zeros_like(scores, dtype=torch.bool)
+    ranks = torch.empty_like(scores, dtype=torch.long)
+    if width == 0:
+        return selected, percentiles, ranks
+
+    # Stable sorts preserve the earlier raw-score order when percentiles tie.
+    raw_order = torch.argsort(scores, dim=0, descending=True, stable=True)
+    normalized_in_raw_order = percentiles.gather(0, raw_order)
+    order = raw_order.gather(0, torch.argsort(
+        normalized_in_raw_order, dim=0, descending=True, stable=True))
+    ranks.scatter_(0, order, torch.arange(heads, device=scores.device)[:, None]
+                   .expand(heads, width))
+
+    total = math.floor(ratio * heads * width)
+    full_ranks, remainder = divmod(total, width)
+    selected |= ranks < full_ranks
+    if remainder:
+        candidates = ranks == full_ranks
+        counts = candidates.sum(dim=1).tolist()
+        # Integer largest remainders avoid floating-point quota drift.
+        numerators = [remainder * count for count in counts]
+        quotas = [number // width for number in numerators]
+        unassigned = remainder - sum(quotas)
+        priority = sorted(range(heads),
+                          key=lambda head: (-(numerators[head] % width), head))
+        for head in priority[:unassigned]:
+            quotas[head] += 1
+        for head, quota in enumerate(quotas):
+            positions = torch.nonzero(candidates[head], as_tuple=False).flatten()
+            ranked = torch.argsort(scores[head, positions], descending=True, stable=True)
+            selected[head, positions[ranked[:quota]]] = True
+    assert int(selected.sum()) == total
+    return selected, percentiles, ranks
+
+
 def select_cross_head(
     scores: torch.Tensor, ratio: float, *, low: float = 0.30,
     high: float = 0.70, closeness: float = 0.15,
@@ -132,7 +184,8 @@ class CrossHeadSnapKVCache(RetainedCache):
                  low: float = 0.30, high: float = 0.70,
                  closeness: float = 0.15, candidate_multiplier: float = 1.20,
                  layer_historical_counts: list[int] | None = None,
-                 selection_rule: str = "percentile"):
+                 selection_rule: str = "percentile",
+                 normalization: str = "percentile"):
         super().__init__(layers, ratio)
         if window < 1:
             raise ValueError("window must be positive")
@@ -141,9 +194,13 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.high = high
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
-        if selection_rule not in ("percentile", "global_raw_topk", "random_global_topk"):
+        if selection_rule not in ("percentile", "global_raw_topk", "random_global_topk",
+                                  "progressive_cross_head"):
             raise ValueError("Unknown cross-head selection rule")
         self.selection_rule = selection_rule
+        if normalization != "percentile":
+            raise ValueError(f"Unsupported cross-head normalization: {normalization}")
+        self.normalization = normalization
         if layer_historical_counts is not None and (
                 len(layer_historical_counts) != layers or
                 any(count < 0 for count in layer_historical_counts)):
@@ -153,6 +210,7 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.cross_layer_trace: list[torch.Tensor] = []
         self.score_trace: list[torch.Tensor] = []
         self.percentile_trace: list[torch.Tensor] = []
+        self.rank_trace: list[torch.Tensor] = []
 
     def start_prefill(self, token_count: int) -> None:
         super().start_prefill(token_count)
@@ -160,6 +218,7 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.cross_layer_trace = []
         self.score_trace = []
         self.percentile_trace = []
+        self.rank_trace = []
 
     def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
                       value: torch.Tensor, scale: float, groups: int) -> None:
@@ -171,14 +230,21 @@ class CrossHeadSnapKVCache(RetainedCache):
                              stage1_mask: torch.Tensor | None = None) -> None:
         length = key.shape[2]
         heads = key.shape[1]
-        if heads != 2:
+        if heads != 2 and self.selection_rule != "progressive_cross_head":
             raise ValueError("This experiment requires exactly two KV heads")
-        if self.selection_rule in ("global_raw_topk", "random_global_topk"):
+        if self.selection_rule in ("global_raw_topk", "random_global_topk",
+                                   "progressive_cross_head"):
             observed = min(self.window, length)
             prefix = length - observed
             if scores.shape != (heads, prefix) or stage1_mask is not None:
-                raise ValueError("Global Top-K requires scores for all historical entries")
-            selected_prefix = select_global_raw_topk(scores, self.ratio)
+                raise ValueError("This selection rule requires all historical scores")
+            if self.selection_rule == "progressive_cross_head":
+                selected_prefix, normalized, ranks = select_progressive_cross_head(
+                    scores, self.ratio, self.normalization)
+            else:
+                selected_prefix = select_global_raw_topk(scores, self.ratio)
+                normalized = torch.full_like(scores, float("nan"))
+                ranks = torch.full_like(scores, -1, dtype=torch.long)
             selected = torch.cat((selected_prefix, torch.ones(
                 (heads, observed), dtype=torch.bool, device=key.device)), dim=1)
             self.cross_layer_trace.append(torch.ones(length, dtype=torch.bool).cpu())
@@ -187,7 +253,10 @@ class CrossHeadSnapKVCache(RetainedCache):
             full_scores = torch.cat((scores, torch.full(
                 (heads, observed), float("nan"), device=key.device)), dim=1)
             self.score_trace.append(full_scores.cpu())
-            self.percentile_trace.append(torch.full_like(full_scores, float("nan")).cpu())
+            self.percentile_trace.append(torch.cat((normalized, torch.full(
+                (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
+            self.rank_trace.append(torch.cat((ranks, torch.full(
+                (heads, observed), -1, dtype=torch.long, device=key.device)), dim=1).cpu())
             positions = [torch.nonzero(selected[h], as_tuple=False).flatten()
                          for h in range(heads)]
             self.layers[layer] = HeadLayerKV(
@@ -232,6 +301,7 @@ class CrossHeadSnapKVCache(RetainedCache):
             (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
         self.percentile_trace.append(torch.cat((percentiles, torch.full(
             (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
+        self.rank_trace.append(torch.full((heads, length), -1, dtype=torch.long).cpu())
         positions = [torch.nonzero(selected_full[h], as_tuple=False).flatten()
                      for h in range(heads)]
         self.layers[layer] = HeadLayerKV(
@@ -278,6 +348,7 @@ class CrossHeadSnapKVCache(RetainedCache):
                 stream,
                 prefill_scores=torch.stack(self.score_trace).numpy(),
                 prefill_percentiles=torch.stack(self.percentile_trace).numpy(),
+                prefill_cross_head_rank=torch.stack(self.rank_trace).numpy(),
                 stage1_candidates=torch.stack(self.candidate_trace).numpy(),
                 cross_layer_stage1=torch.stack(self.cross_layer_trace).numpy(),
                 prefill_selected=torch.stack(self.prefill_selected).numpy(),
@@ -289,7 +360,11 @@ class CrossHeadSnapKVCache(RetainedCache):
                 selection_scope=("global_raw_head_token_topk" if self.selection_rule == "global_raw_topk"
                                  else "global_random_head_token_topk"
                                  if self.selection_rule == "random_global_topk"
+                                 else "progressive_cross_head_rank"
+                                 if self.selection_rule == "progressive_cross_head"
                                  else "position_aligned_cross_head_then_per_head"),
+                normalization=(self.normalization if self.selection_rule == "progressive_cross_head"
+                               else "none"),
                 low_percentile=self.low,
                 high_percentile=self.high,
                 closeness=self.closeness,
