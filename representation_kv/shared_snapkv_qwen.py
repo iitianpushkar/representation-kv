@@ -39,7 +39,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  pyramid_beta: float = 4.0,
                  normalization: str = "percentile",
                  neighborhood_width: int = 5):
-        if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
+        if method not in ("snapkv", "snapkv_no_pool", "snapkv_maxpool",
+                          "snapkv_similarity_maxpool", "cross_head_snapkv",
                           "cross_head_only", "global_raw_topk", "random_global_topk",
                           "progressive_cross_head", "progressive_cross_head_neighborhood",
                           "cross_head_pyramid",
@@ -51,6 +52,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         super().__init__(model, 1.0, window, kernel)
         self.method = method
         self.window = window
+        self.snapkv_kernel = snapkv_kernel
         self.scoring_kernel = kernel
         self.low = low
         self.high = high
@@ -200,8 +202,12 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 normalization=self.normalization,
                 neighborhood_width=self.neighborhood_width)
         else:
-            cache = SnapKVCache(len(snapshot.keys), ratio,
-                                self.window, self.scoring_kernel)
+            paired_max = self.method in ("snapkv_maxpool", "snapkv_similarity_maxpool")
+            cache = SnapKVCache(
+                len(snapshot.keys), ratio, self.window,
+                self.snapkv_kernel if paired_max else self.scoring_kernel,
+                ("similarity_aware_max" if self.method == "snapkv_similarity_maxpool"
+                 else "max" if paired_max else "average"))
         device = snapshot.first_token.device
         _sync(device)
         start = time.perf_counter()
@@ -214,7 +220,11 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 cache.store_prefill_scores(
                     layer, scores, key, value, snapshot.stage1_masks[layer])
             else:
-                cache.store_prefill_scores(layer, scores, key, value)
+                cache.store_prefill_scores(
+                    layer, scores, key, value,
+                    fallback_scores=(snapshot.raw_scores[layer]
+                                     if self.method == "snapkv_similarity_maxpool"
+                                     and snapshot.raw_scores is not None else None))
         cache.finish_token_pass()
         _sync(device)
         cache_build_seconds = time.perf_counter() - start

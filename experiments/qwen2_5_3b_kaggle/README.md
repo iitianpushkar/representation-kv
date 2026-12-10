@@ -1,5 +1,20 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Similarity-aware SnapKV max pooling on HotpotQA
+
+Import [`similarity_aware_snapkv_maxpool_2gpu_kaggle.ipynb`](similarity_aware_snapkv_maxpool_2gpu_kaggle.ipynb)
+to compare only width-5 max-pool SnapKV and similarity-aware width-5
+max-pool SnapKV. Both use per-KV-head Top-K with the same seven historical
+budgets, protected 32-token observation window, and one shared prefill and
+attention-score pass per example. For each historical position, the new rule
+compares its same-head value vector with the maximum-attention position in
+its own centered window. Non-anchor positions at or above cosine threshold
+0.65 are excluded; dissimilar positions receive the window maximum score.
+If fewer than K candidates remain, ordinary max-pooled scores refill the
+budget. The score traces record exclusions and refill selections. The
+notebook includes CPU verification, a two-example GPU smoke run, the 200
+example paired run, and a measured-memory comparison.
+
 ## Progressive cross-head ranks with neighborhood expansion on HotpotQA
 
 Import [`progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb`](progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb)

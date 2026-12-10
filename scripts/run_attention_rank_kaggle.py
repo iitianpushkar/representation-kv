@@ -62,6 +62,7 @@ def make_parser():
                                              "cross_layer_pooled_stage3",
                                              "cross_layer_ablation_pair",
                                              "direct_cross_snapkv_pair",
+                                             "similarity_snapkv_pair",
                                              "cross_layer_pyramid"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
@@ -69,6 +70,8 @@ def make_parser():
                         help="Optional odd-width max pooling; 1 disables pooling")
     parser.add_argument("--snapkv-kernel", type=int, default=5,
                         help="Odd-width average pooling kernel for SnapKV")
+    parser.add_argument("--similarity-threshold", type=float, default=0.65,
+                        help="Cosine cutoff for similarity-aware SnapKV pooling")
     parser.add_argument("--random-seed", type=int, default=12345,
                         help="Base seed for global random KV selection")
     parser.add_argument("--cross-head-normalization", choices=("percentile",),
@@ -237,6 +240,8 @@ def output_name(args):
         return f"qwen2_5_3b_cross_layer70_two_stage_ablations_{args.task}"
     if args.method == "direct_cross_snapkv_pair":
         return f"qwen2_5_3b_direct_cross_snapkv_{args.task}"
+    if args.method == "similarity_snapkv_pair":
+        return f"qwen2_5_3b_similarity_snapkv_maxpool_{args.task}"
     if args.method == "cross_layer_pyramid":
         return f"qwen2_5_3b_cross_layer_pyramid_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
@@ -244,6 +249,8 @@ def output_name(args):
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    if args.method != "similarity_snapkv_pair":
+        config.pop("similarity_threshold", None)
     if args.method != "random_global_topk":
         config.pop("random_seed", None)
     if args.method not in ("progressive_cross_head",
@@ -263,6 +270,10 @@ def config_for(args):
         config["stage1_passes_per_example"] = 1
     if args.method == "direct_cross_snapkv_pair":
         config["paired_methods"] = ["cross_head_only", "snapkv"]
+        config["prefills_per_example"] = 1
+        config["score_passes_per_example"] = 1
+    if args.method == "similarity_snapkv_pair":
+        config["paired_methods"] = ["snapkv_maxpool", "snapkv_similarity_maxpool"]
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
     if args.method in ("progressive_cross_head",
@@ -334,7 +345,7 @@ def main():
     args = parse_args()
     if args.method.startswith("cross_layer_") or args.method in (
             "global_raw_topk", "random_global_topk", "progressive_cross_head",
-            "progressive_cross_head_neighborhood"):
+            "progressive_cross_head_neighborhood", "similarity_snapkv_pair"):
         raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for this method")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"

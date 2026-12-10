@@ -24,6 +24,9 @@ from representation_kv.attention_rank_qwen import SharedPrefillAttentionRankQwen
 from representation_kv.longbench import encode_prompt, records, task_configs
 from representation_kv.progress import configure_logging, log
 from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
+from representation_kv.similarity_snapkv import (
+    max_pool_with_anchors, similarity_aware_max_pool,
+)
 from plot_results import plot_summary
 from run_attention_rank_curve import check_full_baseline
 from run_attention_rank_kaggle import (
@@ -45,8 +48,10 @@ METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
            "cross_layer_pyramid", "direct_cross_snapkv_pair")
+METHODS += ("similarity_snapkv_pair",)
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 DIRECT_PAIR_LABELS = ("cross_head_only", "snapkv")
+SIMILARITY_PAIR_LABELS = ("snapkv_maxpool", "snapkv_similarity_maxpool")
 
 
 def parse_args():
@@ -58,7 +63,8 @@ def parse_args():
 def ratios_for(args):
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                        "random_global_topk", "progressive_cross_head",
-                       "progressive_cross_head_neighborhood"):
+                       "progressive_cross_head_neighborhood",
+                       "similarity_snapkv_pair"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
@@ -74,6 +80,9 @@ def verify_shared_args(args):
     if args.method in ("cross_layer_pooled_stage3", "cross_layer_ablation_pair") \
             and args.snapkv_kernel != 5:
         raise ValueError("The pooled Stage 3 experiment uses kernel size 5")
+    if args.method == "similarity_snapkv_pair" and (
+            args.snapkv_kernel != 5 or not -1.0 <= args.similarity_threshold <= 1.0):
+        raise ValueError("Similarity SnapKV requires width 5 and cosine threshold in [-1, 1]")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
     verify_inputs(check)
@@ -96,6 +105,7 @@ def read_config(path):
     args.pyramid_beta = getattr(args, "pyramid_beta", 4.0)
     args.cross_head_normalization = getattr(args, "cross_head_normalization", "percentile")
     args.neighborhood_width = getattr(args, "neighborhood_width", 5)
+    args.similarity_threshold = getattr(args, "similarity_threshold", 0.65)
     return args
 
 
@@ -132,7 +142,15 @@ def run_worker(args, root, worker):
         fcntl.flock(lock, fcntl.LOCK_UN)
     paired = args.method == "cross_layer_ablation_pair"
     direct_pair = args.method == "direct_cross_snapkv_pair"
-    if direct_pair:
+    similarity_pair = args.method == "similarity_snapkv_pair"
+    if similarity_pair:
+        prefiller = SharedPrefillSnapKVQwen(model, "snapkv_no_pool", args.window, 1)
+        decoders = {
+            label: SharedPrefillSnapKVQwen(
+                model, label, args.window, args.snapkv_kernel)
+            for label in SIMILARITY_PAIR_LABELS
+        }
+    elif direct_pair:
         prefiller = SharedPrefillSnapKVQwen(model, "cross_head_only", args.window, 1,
                                            args.cross_head_low, args.cross_head_high,
                                            args.cross_head_closeness, 1.0)
@@ -192,7 +210,21 @@ def run_worker(args, root, worker):
                 random_seed=args.random_seed + index * model.config.num_hidden_layers)
         else:
             snapshot = prefiller.prefill(input_ids)
-        if direct_pair:
+        if similarity_pair:
+            max_scores = []
+            aware_scores = []
+            for scores, value in zip(snapshot.scores, snapshot.values):
+                pooled, _ = max_pool_with_anchors(scores, args.snapkv_kernel)
+                aware, _, _ = similarity_aware_max_pool(
+                    scores, value, args.similarity_threshold, args.snapkv_kernel)
+                max_scores.append(pooled)
+                aware_scores.append(aware)
+            snapshots = {
+                SIMILARITY_PAIR_LABELS[0]: replace(snapshot, scores=max_scores),
+                SIMILARITY_PAIR_LABELS[1]: replace(
+                    snapshot, scores=aware_scores, raw_scores=max_scores),
+            }
+        elif direct_pair:
             pooled = [F.avg_pool1d(scores.unsqueeze(0),
                                    kernel_size=args.snapkv_kernel, stride=1,
                                    padding=args.snapkv_kernel // 2)[0]
@@ -238,7 +270,8 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
-    labels = (DIRECT_PAIR_LABELS if args.method == "direct_cross_snapkv_pair"
+    labels = (SIMILARITY_PAIR_LABELS if args.method == "similarity_snapkv_pair"
+              else DIRECT_PAIR_LABELS if args.method == "direct_cross_snapkv_pair"
               else PAIRED_LABELS if args.method == "cross_layer_ablation_pair"
               else (None,))
     for label in labels:
@@ -287,7 +320,8 @@ def main():
             baseline_args = argparse.Namespace(**vars(args))
             if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                                "random_global_topk", "progressive_cross_head",
-                               "progressive_cross_head_neighborhood"):
+                               "progressive_cross_head_neighborhood",
+                               "similarity_snapkv_pair"):
                 baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
                                 compressor_factory=compressor_factory(baseline_args))
@@ -319,7 +353,8 @@ def main():
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
         "ratios_per_example": [ratio_name(ratio) for ratio in ratios_for(args)],
-        "methods_per_example": (list(DIRECT_PAIR_LABELS) if args.method == "direct_cross_snapkv_pair"
+        "methods_per_example": (list(SIMILARITY_PAIR_LABELS) if args.method == "similarity_snapkv_pair"
+                                else list(DIRECT_PAIR_LABELS) if args.method == "direct_cross_snapkv_pair"
                                 else list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
                                 else [args.method]),
         "prefills_per_example": 1,

@@ -48,19 +48,22 @@ class SnapKVCache(RetainedCache):
     """Independent per-layer, per-KV-head Top-K with a protected recent window."""
 
     def __init__(self, layers: int, ratio: float, window: int = 32,
-                 kernel: int = 5):
+                 kernel: int = 5, pooling_method: str = "average"):
         super().__init__(layers, ratio)
         if window < 1 or kernel < 1 or kernel % 2 != 1:
             raise ValueError("window must be positive and kernel must be positive odd")
         self.window = window
         self.kernel = kernel
+        self.pooling_method = pooling_method
         self.score_trace: list[torch.Tensor] = []
         self.cross_layer_trace: list[torch.Tensor] = []
+        self.fallback_trace: list[torch.Tensor] = []
 
     def start_prefill(self, token_count: int) -> None:
         super().start_prefill(token_count)
         self.score_trace = []
         self.cross_layer_trace = []
+        self.fallback_trace = []
 
     def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
                       value: torch.Tensor, scale: float, groups: int) -> None:
@@ -70,7 +73,8 @@ class SnapKVCache(RetainedCache):
 
     def store_prefill_scores(self, layer: int, scores: torch.Tensor | None,
                              key: torch.Tensor, value: torch.Tensor,
-                             stage1_mask: torch.Tensor | None = None) -> None:
+                             stage1_mask: torch.Tensor | None = None,
+                             fallback_scores: torch.Tensor | None = None) -> None:
         length = key.shape[2]
         kv_heads = key.shape[1]
         observed = min(self.window, length)
@@ -91,8 +95,28 @@ class SnapKVCache(RetainedCache):
             if allowed.numel() < count:
                 raise ValueError("Stage 1 retained fewer positions than the final budget")
             # Stable ties and chronological cache order make reruns reproducible.
-            chosen = allowed[torch.argsort(scores[:, allowed], dim=-1,
-                                           descending=True, stable=True)[:, :count]]
+            if fallback_scores is not None:
+                if fallback_scores.shape != scores.shape:
+                    raise ValueError("Fallback scores must match pooled scores")
+                # Eligible entries always precede excluded entries; a fallback
+                # fills only a quota that exceeds the eligible candidate count.
+                chosen_rows = []
+                for head in range(kv_heads):
+                    ranked = allowed[torch.argsort(
+                        scores[head, allowed], descending=True, stable=True)]
+                    eligible = ranked[torch.isfinite(scores[head, ranked])]
+                    if eligible.numel() < count:
+                        excluded = ranked[~torch.isfinite(scores[head, ranked])]
+                        refill = excluded[torch.argsort(
+                            fallback_scores[head, excluded], descending=True,
+                            stable=True)[:count - eligible.numel()]]
+                        chosen_rows.append(torch.cat((eligible, refill)))
+                    else:
+                        chosen_rows.append(eligible[:count])
+                chosen = torch.stack(chosen_rows)
+            else:
+                chosen = allowed[torch.argsort(scores[:, allowed], dim=-1,
+                                               descending=True, stable=True)[:, :count]]
             chosen = chosen.sort(dim=-1).values
             tail = torch.arange(prefix, length, device=key.device).expand(kv_heads, -1)
             indices = torch.cat((chosen, tail), dim=-1)
@@ -104,6 +128,11 @@ class SnapKVCache(RetainedCache):
             score_row[:, :prefix] = scores
         self.score_trace.append(score_row.cpu())
         self.prefill_selected.append(selected.cpu())
+        fallback_row = torch.zeros((kv_heads, length), dtype=torch.bool,
+                                   device=key.device)
+        if fallback_scores is not None and self.ratio != 1.0 and prefix:
+            fallback_row[:, :prefix] = selected[:, :prefix] & ~torch.isfinite(scores)
+        self.fallback_trace.append(fallback_row.cpu())
         gather_index = indices[None, :, :, None].expand(1, kv_heads, -1, key.shape[-1])
         self.layers[layer] = LayerKV(
             key.gather(2, gather_index).contiguous(),
@@ -141,12 +170,13 @@ class SnapKVCache(RetainedCache):
                 prefill_scores=torch.stack(self.score_trace).numpy(),
                 cross_layer_stage1=torch.stack(self.cross_layer_trace).numpy(),
                 prefill_selected=torch.stack(self.prefill_selected).numpy(),
+                prefill_fallback_selected=torch.stack(self.fallback_trace).numpy(),
                 decode_selected=np.asarray(self.decode_selected, dtype=np.bool_),
                 decode_positions=np.arange(self.prompt_tokens,
                                            self.prompt_tokens + decoded),
                 observation_window=self.window,
                 pooling_kernel=self.kernel,
-                pooling_method="average",
+                pooling_method=self.pooling_method,
                 selection_scope="per_kv_head_per_layer",
             )
         temporary.replace(path)
