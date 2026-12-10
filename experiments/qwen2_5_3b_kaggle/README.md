@@ -1,5 +1,22 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Progressive cross-head ranks with neighborhood expansion on HotpotQA
+
+Import [`progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb`](progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb)
+to run the neighborhood variant on the same 200 HotpotQA examples and seven
+ratios as the per-head progressive experiment below. It shares one full
+prefill and unpooled attention-score pass across ratios for each example.
+After each head fills its historical quota by cross-head rank and within-head
+percentile, every selected center propagates its percentile to same-head
+neighbors in an odd-width window. Overlapping windows keep the maximum score.
+A final per-head Top-K of propagated scores restores the original per-head
+quota; ties favor selected centers, then earlier positions. The notebook uses
+width 5 and can be switched to width 3. The last 32 prompt positions remain
+protected outside the historical budget. Score traces save center masks,
+expanded masks, propagated percentiles, and final masks for comparison with
+the previous method. The notebook runs a CPU check and a two-example GPU smoke
+test before the full curve.
+
 ## Progressive cross-head rank selection on HotpotQA
 
 Import [`progressive_cross_head_hotpotqa_2gpu_kaggle.ipynb`](progressive_cross_head_hotpotqa_2gpu_kaggle.ipynb)

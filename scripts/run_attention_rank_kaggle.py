@@ -55,6 +55,7 @@ def make_parser():
                                              "snapkv_no_pool", "cross_head_snapkv",
                                              "cross_head_only", "global_raw_topk",
                                              "random_global_topk", "progressive_cross_head",
+                                             "progressive_cross_head_neighborhood",
                                              "cross_head_pyramid",
                                              "cross_layer_cross_head",
                                              "cross_layer_stage2_only",
@@ -72,6 +73,8 @@ def make_parser():
                         help="Base seed for global random KV selection")
     parser.add_argument("--cross-head-normalization", choices=("percentile",),
                         default="percentile")
+    parser.add_argument("--neighborhood-width", type=int, choices=(3, 5), default=5,
+                        help="Same-head expansion width for progressive cross-head neighborhoods")
     parser.add_argument("--pyramid-beta", type=float, default=4.0,
                         help="PyramidKV arithmetic layer-budget slope")
     parser.add_argument("--cross-head-low", type=float, default=0.30)
@@ -219,6 +222,9 @@ def output_name(args):
         return f"qwen2_5_3b_random_global_topk_{args.task}"
     if args.method == "progressive_cross_head":
         return f"qwen2_5_3b_progressive_cross_head_per_head_{args.task}"
+    if args.method == "progressive_cross_head_neighborhood":
+        return (f"qwen2_5_3b_progressive_cross_head_neighborhood"
+                f"_w{args.neighborhood_width}_{args.task}")
     if args.method == "cross_head_pyramid":
         return f"qwen2_5_3b_cross_head_pyramid_{args.task}"
     if args.method == "cross_layer_cross_head":
@@ -240,8 +246,11 @@ def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
     if args.method != "random_global_topk":
         config.pop("random_seed", None)
-    if args.method != "progressive_cross_head":
+    if args.method not in ("progressive_cross_head",
+                           "progressive_cross_head_neighborhood"):
         config.pop("cross_head_normalization", None)
+    if args.method != "progressive_cross_head_neighborhood":
+        config.pop("neighborhood_width", None)
     if args.method not in ("cross_layer_pyramid", "cross_head_pyramid"):
         config.pop("pyramid_beta", None)
     if args.method in ("cross_layer_cross_head", "cross_layer_stage2_only",
@@ -256,13 +265,17 @@ def config_for(args):
         config["paired_methods"] = ["cross_head_only", "snapkv"]
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
-    if args.method == "progressive_cross_head":
+    if args.method in ("progressive_cross_head",
+                       "progressive_cross_head_neighborhood"):
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
         config["historical_budget"] = "floor(ratio * kv_heads * historical_positions)"
         config["per_head_budget"] = "even_split_of_historical_budget_remainder_by_head_index"
         config["selection_order"] = "cross_head_rank_then_per_head_percentile"
         config["observation_window"] = "protected_per_kv_head_per_layer"
+        if args.method == "progressive_cross_head_neighborhood":
+            config["neighborhood_score"] = "max_center_percentile_within_same_head"
+            config["final_selection"] = "per_head_topk_propagated_percentile_center_first_on_ties"
     if args.method == "cross_layer_pyramid":
         config["pyramid_budget_scope"] = "historical_prefix_layers_1_to_35"
         config["layer_zero"] = "full"
@@ -271,7 +284,7 @@ def config_for(args):
         config["pyramid_budget_scope"] = "historical_prefix_all_layers"
         config["observation_window"] = "protected_per_kv_head_per_layer"
     if args.method in ("cross_head_only", "global_raw_topk", "random_global_topk",
-                       "progressive_cross_head",
+                       "progressive_cross_head", "progressive_cross_head_neighborhood",
                        "cross_head_pyramid",
                        "cross_layer_stage2_only",
                        "cross_layer_ablation_pair", "direct_cross_snapkv_pair"):
@@ -281,6 +294,7 @@ def config_for(args):
         config.pop("snapkv_kernel", None)
     if args.method in ("snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
                        "global_raw_topk", "random_global_topk", "progressive_cross_head",
+                       "progressive_cross_head_neighborhood",
                        "cross_head_pyramid",
                        "cross_layer_cross_head", "cross_layer_stage2_only"):
         config.pop("snapkv_kernel", None)
@@ -319,7 +333,8 @@ def load_model(model_path: str):
 def main():
     args = parse_args()
     if args.method.startswith("cross_layer_") or args.method in (
-            "global_raw_topk", "random_global_topk", "progressive_cross_head"):
+            "global_raw_topk", "random_global_topk", "progressive_cross_head",
+            "progressive_cross_head_neighborhood"):
         raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for this method")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"

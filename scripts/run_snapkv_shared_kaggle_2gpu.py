@@ -40,6 +40,7 @@ PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "global_raw_topk", "random_global_topk", "progressive_cross_head",
+           "progressive_cross_head_neighborhood",
            "cross_head_pyramid",
            "cross_layer_cross_head", "cross_layer_stage2_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
@@ -56,7 +57,8 @@ def parse_args():
 
 def ratios_for(args):
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
-                       "random_global_topk", "progressive_cross_head"):
+                       "random_global_topk", "progressive_cross_head",
+                       "progressive_cross_head_neighborhood"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
@@ -93,6 +95,7 @@ def read_config(path):
         args, "cross_head_candidate_multiplier", 1.20)
     args.pyramid_beta = getattr(args, "pyramid_beta", 4.0)
     args.cross_head_normalization = getattr(args, "cross_head_normalization", "percentile")
+    args.neighborhood_width = getattr(args, "neighborhood_width", 5)
     return args
 
 
@@ -154,7 +157,8 @@ def run_worker(args, root, worker):
                 model, args.method, args.window, args.snapkv_kernel,
                 args.cross_head_low, args.cross_head_high,
                 args.cross_head_closeness, args.cross_head_candidate_multiplier,
-                args.pyramid_beta, args.cross_head_normalization))
+                args.pyramid_beta, args.cross_head_normalization,
+                args.neighborhood_width))
         decoders = {None: prefiller}
     prompts, maximums = task_configs(args.longbench_code)
     max_new = args.max_new_tokens or maximums[args.task]
@@ -282,7 +286,8 @@ def main():
             args.tasks = [args.task]
             baseline_args = argparse.Namespace(**vars(args))
             if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
-                               "random_global_topk", "progressive_cross_head"):
+                               "random_global_topk", "progressive_cross_head",
+                               "progressive_cross_head_neighborhood"):
                 baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
                                 compressor_factory=compressor_factory(baseline_args))

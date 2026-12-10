@@ -37,10 +37,11 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  high: float = 0.70, closeness: float = 0.15,
                  candidate_multiplier: float = 1.20,
                  pyramid_beta: float = 4.0,
-                 normalization: str = "percentile"):
+                 normalization: str = "percentile",
+                 neighborhood_width: int = 5):
         if method not in ("snapkv", "snapkv_no_pool", "cross_head_snapkv",
                           "cross_head_only", "global_raw_topk", "random_global_topk",
-                          "progressive_cross_head",
+                          "progressive_cross_head", "progressive_cross_head_neighborhood",
                           "cross_head_pyramid",
                           "cross_layer_cross_head", "cross_layer_stage2_only",
                           "cross_layer_pooled_stage3"):
@@ -57,6 +58,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
         self.candidate_multiplier = candidate_multiplier
         self.pyramid_beta = pyramid_beta
         self.normalization = normalization
+        self.neighborhood_width = neighborhood_width
         self._keys: list[torch.Tensor] = []
         self._values: list[torch.Tensor] = []
         self._scores: list[torch.Tensor] = []
@@ -87,7 +89,8 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                    **kwargs):
         if self.phase == "decode" and self.method in (
                 "cross_head_snapkv", "cross_head_only", "global_raw_topk",
-                "random_global_topk", "progressive_cross_head", "cross_head_pyramid",
+                "random_global_topk", "progressive_cross_head",
+                "progressive_cross_head_neighborhood", "cross_head_pyramid",
                 "cross_layer_cross_head",
                 "cross_layer_stage2_only"):
             return CrossHeadSnapKVQwen._attention(
@@ -172,6 +175,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
             raise ValueError("max_new_tokens must be positive")
         if self.method in ("cross_head_snapkv", "cross_head_only", "global_raw_topk",
                            "random_global_topk", "progressive_cross_head",
+                           "progressive_cross_head_neighborhood",
                            "cross_head_pyramid", "cross_layer_cross_head",
                            "cross_layer_stage2_only"):
             layer_counts = (pyramid_all_layer_counts(
@@ -183,14 +187,18 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 self.low, self.high, self.closeness,
                 1.0 if self.method in ("cross_head_only", "cross_head_pyramid",
                                        "cross_layer_stage2_only", "global_raw_topk",
-                                       "random_global_topk", "progressive_cross_head")
+                                       "random_global_topk", "progressive_cross_head",
+                                       "progressive_cross_head_neighborhood")
                 else self.candidate_multiplier,
                 layer_historical_counts=layer_counts,
                 selection_rule=("global_raw_topk" if self.method == "global_raw_topk"
                                 else "random_global_topk" if self.method == "random_global_topk"
                                 else "progressive_cross_head" if self.method == "progressive_cross_head"
+                                else "progressive_cross_head_neighborhood"
+                                if self.method == "progressive_cross_head_neighborhood"
                                 else "percentile"),
-                normalization=self.normalization)
+                normalization=self.normalization,
+                neighborhood_width=self.neighborhood_width)
         else:
             cache = SnapKVCache(len(snapshot.keys), ratio,
                                 self.window, self.scoring_kernel)

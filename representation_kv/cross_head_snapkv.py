@@ -84,6 +84,50 @@ def select_progressive_cross_head(
     return selected, percentiles, ranks
 
 
+def select_progressive_cross_head_neighborhood(
+    scores: torch.Tensor, ratio: float, neighborhood_width: int = 5,
+    normalization: str = "percentile",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Expand per-head rank-selected centers, then prune by propagated percentile.
+
+    Each center contributes its own percentile to same-head neighbors. Overlaps
+    take the maximum. The final per-head quota equals that head's center count.
+    Equal propagated scores favor centers, then earlier positions.
+    """
+    if neighborhood_width not in (3, 5):
+        raise ValueError("Neighborhood width must be 3 or 5")
+    centers, percentiles, ranks = select_progressive_cross_head(
+        scores, ratio, normalization)
+    heads, width = scores.shape
+    propagated = torch.full_like(percentiles, -float("inf"))
+    radius = neighborhood_width // 2
+    for offset in range(-radius, radius + 1):
+        if offset < 0:
+            source = slice(-offset, width)
+            target = slice(0, width + offset)
+        else:
+            source = slice(0, width - offset)
+            target = slice(offset, width)
+        contribution = torch.where(
+            centers[:, source], percentiles[:, source], -float("inf"))
+        propagated[:, target] = torch.maximum(propagated[:, target], contribution)
+
+    expanded = torch.isfinite(propagated)
+    selected = torch.zeros_like(centers)
+    for head in range(heads):
+        quota = int(centers[head].sum())
+        # Stable score sort preserves the earlier center-first, position-order
+        # sort when propagated percentiles tie.
+        center_first = torch.argsort(centers[head].to(torch.int8),
+                                      descending=True, stable=True)
+        by_score = torch.argsort(propagated[head, center_first],
+                                 descending=True, stable=True)
+        selected[head, center_first[by_score[:quota]]] = True
+    assert not torch.any(selected & ~expanded)
+    assert torch.equal(selected.sum(dim=1), centers.sum(dim=1))
+    return selected, centers, percentiles, ranks, propagated
+
+
 def select_cross_head(
     scores: torch.Tensor, ratio: float, *, low: float = 0.30,
     high: float = 0.70, closeness: float = 0.15,
@@ -177,7 +221,8 @@ class CrossHeadSnapKVCache(RetainedCache):
                  closeness: float = 0.15, candidate_multiplier: float = 1.20,
                  layer_historical_counts: list[int] | None = None,
                  selection_rule: str = "percentile",
-                 normalization: str = "percentile"):
+                 normalization: str = "percentile",
+                 neighborhood_width: int = 5):
         super().__init__(layers, ratio)
         if window < 1:
             raise ValueError("window must be positive")
@@ -187,12 +232,16 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.closeness = closeness
         self.candidate_multiplier = candidate_multiplier
         if selection_rule not in ("percentile", "global_raw_topk", "random_global_topk",
-                                  "progressive_cross_head"):
+                                  "progressive_cross_head",
+                                  "progressive_cross_head_neighborhood"):
             raise ValueError("Unknown cross-head selection rule")
         self.selection_rule = selection_rule
         if normalization != "percentile":
             raise ValueError(f"Unsupported cross-head normalization: {normalization}")
         self.normalization = normalization
+        if neighborhood_width not in (3, 5):
+            raise ValueError("Neighborhood width must be 3 or 5")
+        self.neighborhood_width = neighborhood_width
         if layer_historical_counts is not None and (
                 len(layer_historical_counts) != layers or
                 any(count < 0 for count in layer_historical_counts)):
@@ -203,6 +252,9 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.score_trace: list[torch.Tensor] = []
         self.percentile_trace: list[torch.Tensor] = []
         self.rank_trace: list[torch.Tensor] = []
+        self.center_trace: list[torch.Tensor] = []
+        self.expanded_trace: list[torch.Tensor] = []
+        self.propagated_trace: list[torch.Tensor] = []
 
     def start_prefill(self, token_count: int) -> None:
         super().start_prefill(token_count)
@@ -211,6 +263,9 @@ class CrossHeadSnapKVCache(RetainedCache):
         self.score_trace = []
         self.percentile_trace = []
         self.rank_trace = []
+        self.center_trace = []
+        self.expanded_trace = []
+        self.propagated_trace = []
 
     def store_prefill(self, layer: int, query: torch.Tensor, key: torch.Tensor,
                       value: torch.Tensor, scale: float, groups: int) -> None:
@@ -222,15 +277,29 @@ class CrossHeadSnapKVCache(RetainedCache):
                              stage1_mask: torch.Tensor | None = None) -> None:
         length = key.shape[2]
         heads = key.shape[1]
-        if heads != 2 and self.selection_rule != "progressive_cross_head":
+        if heads != 2 and self.selection_rule not in (
+                "progressive_cross_head", "progressive_cross_head_neighborhood"):
             raise ValueError("This experiment requires exactly two KV heads")
         if self.selection_rule in ("global_raw_topk", "random_global_topk",
-                                   "progressive_cross_head"):
+                                   "progressive_cross_head",
+                                   "progressive_cross_head_neighborhood"):
             observed = min(self.window, length)
             prefix = length - observed
             if scores.shape != (heads, prefix) or stage1_mask is not None:
                 raise ValueError("This selection rule requires all historical scores")
-            if self.selection_rule == "progressive_cross_head":
+            if self.selection_rule == "progressive_cross_head_neighborhood":
+                selected_prefix, centers, normalized, ranks, propagated = (
+                    select_progressive_cross_head_neighborhood(
+                        scores, self.ratio, self.neighborhood_width,
+                        self.normalization))
+                expanded = torch.isfinite(propagated)
+                self.center_trace.append(torch.cat((centers, torch.zeros(
+                    (heads, observed), dtype=torch.bool, device=key.device)), dim=1).cpu())
+                self.expanded_trace.append(torch.cat((expanded, torch.zeros(
+                    (heads, observed), dtype=torch.bool, device=key.device)), dim=1).cpu())
+                self.propagated_trace.append(torch.cat((propagated, torch.full(
+                    (heads, observed), float("nan"), device=key.device)), dim=1).cpu())
+            elif self.selection_rule == "progressive_cross_head":
                 selected_prefix, normalized, ranks = select_progressive_cross_head(
                     scores, self.ratio, self.normalization)
             else:
@@ -240,7 +309,12 @@ class CrossHeadSnapKVCache(RetainedCache):
             selected = torch.cat((selected_prefix, torch.ones(
                 (heads, observed), dtype=torch.bool, device=key.device)), dim=1)
             self.cross_layer_trace.append(torch.ones(length, dtype=torch.bool).cpu())
-            self.candidate_trace.append(selected.cpu())
+            if self.selection_rule == "progressive_cross_head_neighborhood":
+                candidates = torch.cat((expanded, torch.ones(
+                    (heads, observed), dtype=torch.bool, device=key.device)), dim=1)
+            else:
+                candidates = selected
+            self.candidate_trace.append(candidates.cpu())
             self.prefill_selected.append(selected.cpu())
             full_scores = torch.cat((scores, torch.full(
                 (heads, observed), float("nan"), device=key.device)), dim=1)
@@ -335,6 +409,15 @@ class CrossHeadSnapKVCache(RetainedCache):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
+        neighborhood_trace = {}
+        if self.selection_rule == "progressive_cross_head_neighborhood":
+            neighborhood_trace = {
+                "prefill_centers": torch.stack(self.center_trace).numpy(),
+                "prefill_expanded": torch.stack(self.expanded_trace).numpy(),
+                "prefill_propagated_percentile": torch.stack(
+                    self.propagated_trace).numpy(),
+                "neighborhood_width": self.neighborhood_width,
+            }
         with temporary.open("wb") as stream:
             np.savez_compressed(
                 stream,
@@ -354,12 +437,16 @@ class CrossHeadSnapKVCache(RetainedCache):
                                  if self.selection_rule == "random_global_topk"
                                  else "per_head_progressive_cross_head_rank"
                                  if self.selection_rule == "progressive_cross_head"
+                                 else "per_head_progressive_cross_head_neighborhood"
+                                 if self.selection_rule == "progressive_cross_head_neighborhood"
                                  else "position_aligned_cross_head_then_per_head"),
-                normalization=(self.normalization if self.selection_rule == "progressive_cross_head"
+                normalization=(self.normalization if self.selection_rule in (
+                    "progressive_cross_head", "progressive_cross_head_neighborhood")
                                else "none"),
                 low_percentile=self.low,
                 high_percentile=self.high,
                 closeness=self.closeness,
                 candidate_multiplier=self.candidate_multiplier,
+                **neighborhood_trace,
             )
         temporary.replace(path)
