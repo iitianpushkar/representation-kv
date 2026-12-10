@@ -11,8 +11,11 @@ compares its same-head value vector with the maximum-attention position in
 its own centered window. Non-anchor positions at or above cosine threshold
 0.65 are excluded; dissimilar positions receive the window maximum score.
 If fewer than K candidates remain, ordinary max-pooled scores refill the
-budget. The score traces record exclusions and refill selections. The
-notebook includes CPU verification, a two-example GPU smoke run, the 200
+budget. Small prediction records contain exclusion and refill counts; this
+paired run writes no per-example NPZ traces and removes old traces when
+resuming in the same output directory. The notebook also includes an optional
+`--prune-pair-traces` command to reclaim an existing folder without loading
+the model. It includes CPU verification, a two-example GPU smoke run, the 200
 example paired run, and a measured-memory comparison.
 
 ## Progressive cross-head ranks with neighborhood expansion on HotpotQA

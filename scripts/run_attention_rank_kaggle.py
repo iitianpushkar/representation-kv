@@ -249,6 +249,7 @@ def output_name(args):
 
 def config_for(args):
     config = {key: value for key, value in vars(args).items() if key != "verify_only"}
+    config.pop("prune_pair_traces", None)
     if args.method != "similarity_snapkv_pair":
         config.pop("similarity_threshold", None)
     if args.method != "random_global_topk":

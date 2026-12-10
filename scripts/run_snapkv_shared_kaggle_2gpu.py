@@ -56,6 +56,8 @@ SIMILARITY_PAIR_LABELS = ("snapkv_maxpool", "snapkv_similarity_maxpool")
 
 def parse_args():
     parser = make_parser()
+    parser.add_argument("--prune-pair-traces", action="store_true",
+                        help="Remove old similarity-pair NPZ traces without loading a model")
     parser.set_defaults(ratios=list(RATIOS), method="cross_layer_cross_head")
     return parser.parse_args()
 
@@ -129,6 +131,69 @@ def example_paths(root, name, task, index):
             condition / "scores" / task / f"{index:06d}.npz")
 
 
+def result_complete(row_path, trace_path, *, save_trace):
+    return row_path.exists() and (not save_trace or trace_path.exists())
+
+
+def prune_similarity_traces(root, task, window):
+    """Migrate old paired-run diagnostics to JSON, then remove NPZ files."""
+    import numpy as np
+
+    removed = 0
+    freed = 0
+    for label in SIMILARITY_PAIR_LABELS:
+        for ratio in PAIR_RATIOS:
+            condition = root / label / ratio_name(ratio)
+            trace_dir = condition / "scores" / task
+            if not trace_dir.is_dir():
+                continue
+            changed = False
+            for path in trace_dir.glob("*.npz"):
+                row_path = condition / "examples" / task / f"{path.stem}.json"
+                if row_path.exists():
+                    row = json.loads(row_path.read_text())
+                    if "prefill_scored_entries" not in row:
+                        row["prefill_scored_entries"] = (
+                            len(row["layer_counts_prefill"]) * 2
+                            * max(row["prompt_tokens"] - window, 0))
+                    if "prefill_excluded_entries" not in row or \
+                            "prefill_fallback_entries" not in row:
+                        with np.load(path) as trace:
+                            scores = trace["prefill_scores"]
+                            row["prefill_excluded_entries"] = (
+                                int(np.isneginf(scores).sum())
+                                if label == "snapkv_similarity_maxpool" else 0)
+                            row["prefill_fallback_entries"] = int(
+                                trace["prefill_fallback_selected"].sum())
+                    row["score_trace"] = None
+                    temporary = row_path.with_suffix(".json.tmp")
+                    temporary.write_text(json.dumps(row, ensure_ascii=False) + "\n")
+                    temporary.replace(row_path)
+                    changed = True
+                freed += path.stat().st_size
+                path.unlink()
+                removed += 1
+            aggregate = condition / f"{task}.jsonl"
+            if changed and aggregate.exists():
+                temporary = aggregate.with_suffix(".jsonl.tmp")
+                with aggregate.open(encoding="utf-8") as source, \
+                        temporary.open("w", encoding="utf-8") as target:
+                    for line in source:
+                        if not line.strip():
+                            continue
+                        index = json.loads(line)["index"]
+                        row_path = condition / "examples" / task / f"{index:06d}.json"
+                        target.write(row_path.read_text() if row_path.exists() else line)
+                temporary.replace(aggregate)
+            for directory in (trace_dir, trace_dir.parent):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+    if removed:
+        log.info("OLD_TRACES_REMOVED count=%d freed_mib=%.2f", removed, freed / 2**20)
+
+
 def run_worker(args, root, worker):
     configure_logging(root / f"worker_{worker}.log")
     if torch.cuda.device_count() != 1:
@@ -193,8 +258,9 @@ def run_worker(args, root, worker):
         pending = [
             (label, ratio, name)
             for label in decoders for ratio, name in zip(ratios_for(args), names)
-            if not all(path.exists() for path in example_paths(
-                root / label if label else root, name, args.task, index))
+            if not result_complete(*example_paths(
+                root / label if label else root, name, args.task, index),
+                save_trace=not similarity_pair)
         ]
         if not pending:
             continue
@@ -213,12 +279,16 @@ def run_worker(args, root, worker):
         if similarity_pair:
             max_scores = []
             aware_scores = []
+            excluded_entries = 0
+            scored_entries = 0
             for scores, value in zip(snapshot.scores, snapshot.values):
                 pooled, _ = max_pool_with_anchors(scores, args.snapkv_kernel)
-                aware, _, _ = similarity_aware_max_pool(
+                aware, _, excluded = similarity_aware_max_pool(
                     scores, value, args.similarity_threshold, args.snapkv_kernel)
                 max_scores.append(pooled)
                 aware_scores.append(aware)
+                excluded_entries += int(excluded.sum().item())
+                scored_entries += excluded.numel()
             snapshots = {
                 SIMILARITY_PAIR_LABELS[0]: replace(snapshot, scores=max_scores),
                 SIMILARITY_PAIR_LABELS[1]: replace(
@@ -246,12 +316,21 @@ def run_worker(args, root, worker):
                                           tokenizer.eos_token_id)
             method_root = root / label if label else root
             row_path, trace_path = example_paths(method_root, name, args.task, index)
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            decoder.cache.save_trace(trace_path)
-            relative_trace = f"scores/{args.task}/{index:06d}.npz"
+            if similarity_pair:
+                relative_trace = None
+            else:
+                trace_path.parent.mkdir(parents=True, exist_ok=True)
+                decoder.cache.save_trace(trace_path)
+                relative_trace = f"scores/{args.task}/{index:06d}.npz"
             row = prediction_row(index, item, input_ids, original, max_prompt,
                                  result, relative_trace)
             row["pred"] = tokenizer.decode(result.token_ids, skip_special_tokens=True)
+            if similarity_pair:
+                row["prefill_scored_entries"] = scored_entries
+                row["prefill_excluded_entries"] = (
+                    excluded_entries if label == "snapkv_similarity_maxpool" else 0)
+                row["prefill_fallback_entries"] = sum(
+                    int(mask.sum()) for mask in decoder.cache.fallback_trace)
             if result.head_counts_prefill is not None:
                 row["head_counts_prefill"] = result.head_counts_prefill
                 row["head_counts_final"] = result.head_counts_final
@@ -281,7 +360,9 @@ def finalize(args, root):
             for index in range(total):
                 row_path, trace_path = example_paths(
                     method_root, name, args.task, index)
-                if not row_path.exists() or not trace_path.exists():
+                if not result_complete(
+                        row_path, trace_path,
+                        save_trace=args.method != "similarity_snapkv_pair"):
                     raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
                 row = json.loads(row_path.read_text())
                 if row["index"] != index:
@@ -329,8 +410,15 @@ def main():
 
     args = parse_args()
     root = result_root(args)
-    configure_logging(None if args.verify_only else root / "run.log")
+    configure_logging(None if args.verify_only or args.prune_pair_traces
+                      else root / "run.log")
     verify_shared_args(args)
+    if args.prune_pair_traces:
+        if args.method != "similarity_snapkv_pair" or not root.is_dir():
+            raise ValueError("Trace cleanup requires an existing similarity-pair output directory")
+        prune_similarity_traces(root, args.task, args.window)
+        log.info("TRACE_CLEANUP_DONE root=%s", root)
+        return
     if args.verify_only:
         log.info("VERIFY_ONLY_DONE method=%s ratios=%s", args.method, ratios_for(args))
         return
@@ -350,6 +438,8 @@ def main():
             raise RuntimeError(f"Run configuration differs from {config_path}")
     else:
         config_path.write_text(json.dumps(config, indent=2) + "\n")
+    if args.method == "similarity_snapkv_pair":
+        prune_similarity_traces(root, args.task, args.window)
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
         "ratios_per_example": [ratio_name(ratio) for ratio in ratios_for(args)],
