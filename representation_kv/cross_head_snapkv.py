@@ -43,11 +43,12 @@ def select_global_raw_topk(scores: torch.Tensor, ratio: float) -> torch.Tensor:
 def select_progressive_cross_head(
     scores: torch.Tensor, ratio: float, normalization: str = "percentile",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fill complete position-covering head ranks, then a proportional partial rank.
+    """Fill each head's budget by cross-head rank, then per-head percentile.
 
     Percentiles rank positions within each head. At each position, equal
     percentiles are ordered by raw score, then by original head index.
-    Returns the selection, normalized scores, and zero-based rank per entry.
+    The total floor budget is split evenly across heads, with remaining slots
+    assigned by head index. Returns selection, percentiles, and zero-based rank.
     """
     if scores.ndim != 2 or scores.shape[0] < 1 or not 0 < ratio <= 1:
         raise ValueError("Expected [heads, positions] scores and ratio in (0, 1]")
@@ -71,23 +72,14 @@ def select_progressive_cross_head(
                    .expand(heads, width))
 
     total = math.floor(ratio * heads * width)
-    full_ranks, remainder = divmod(total, width)
-    selected |= ranks < full_ranks
-    if remainder:
-        candidates = ranks == full_ranks
-        counts = candidates.sum(dim=1).tolist()
-        # Integer largest remainders avoid floating-point quota drift.
-        numerators = [remainder * count for count in counts]
-        quotas = [number // width for number in numerators]
-        unassigned = remainder - sum(quotas)
-        priority = sorted(range(heads),
-                          key=lambda head: (-(numerators[head] % width), head))
-        for head in priority[:unassigned]:
-            quotas[head] += 1
-        for head, quota in enumerate(quotas):
-            positions = torch.nonzero(candidates[head], as_tuple=False).flatten()
-            ranked = torch.argsort(scores[head, positions], descending=True, stable=True)
-            selected[head, positions[ranked[:quota]]] = True
+    base, extra = divmod(total, heads)
+    for head in range(heads):
+        quota = base + (head < extra)
+        # A stable second sort keeps descending percentile order within each
+        # rank category. Equal percentiles favor earlier token positions.
+        by_percentile = torch.argsort(percentiles[head], descending=True, stable=True)
+        by_rank = torch.argsort(ranks[head, by_percentile], stable=True)
+        selected[head, by_percentile[by_rank[:quota]]] = True
     assert int(selected.sum()) == total
     return selected, percentiles, ranks
 
@@ -360,7 +352,7 @@ class CrossHeadSnapKVCache(RetainedCache):
                 selection_scope=("global_raw_head_token_topk" if self.selection_rule == "global_raw_topk"
                                  else "global_random_head_token_topk"
                                  if self.selection_rule == "random_global_topk"
-                                 else "progressive_cross_head_rank"
+                                 else "per_head_progressive_cross_head_rank"
                                  if self.selection_rule == "progressive_cross_head"
                                  else "position_aligned_cross_head_then_per_head"),
                 normalization=(self.normalization if self.selection_rule == "progressive_cross_head"

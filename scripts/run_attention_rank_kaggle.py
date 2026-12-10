@@ -218,7 +218,7 @@ def output_name(args):
     if args.method == "random_global_topk":
         return f"qwen2_5_3b_random_global_topk_{args.task}"
     if args.method == "progressive_cross_head":
-        return f"qwen2_5_3b_progressive_cross_head_{args.task}"
+        return f"qwen2_5_3b_progressive_cross_head_per_head_{args.task}"
     if args.method == "cross_head_pyramid":
         return f"qwen2_5_3b_cross_head_pyramid_{args.task}"
     if args.method == "cross_layer_cross_head":
@@ -260,6 +260,8 @@ def config_for(args):
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
         config["historical_budget"] = "floor(ratio * kv_heads * historical_positions)"
+        config["per_head_budget"] = "even_split_of_historical_budget_remainder_by_head_index"
+        config["selection_order"] = "cross_head_rank_then_per_head_percentile"
         config["observation_window"] = "protected_per_kv_head_per_layer"
     if args.method == "cross_layer_pyramid":
         config["pyramid_budget_scope"] = "historical_prefix_layers_1_to_35"
