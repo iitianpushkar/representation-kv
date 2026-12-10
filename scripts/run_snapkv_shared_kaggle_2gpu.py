@@ -58,8 +58,11 @@ def parse_args():
     parser = make_parser()
     parser.add_argument("--prune-pair-traces", action="store_true",
                         help="Remove old similarity-pair NPZ traces without loading a model")
-    parser.set_defaults(ratios=list(RATIOS), method="cross_layer_cross_head")
-    return parser.parse_args()
+    parser.set_defaults(ratios=None, method="cross_layer_cross_head")
+    args = parser.parse_args()
+    if args.ratios is None:
+        args.ratios = list(ratios_for(args))
+    return args
 
 
 def ratios_for(args):
