@@ -7,7 +7,7 @@ to compare progressive cross-head neighborhoods with width-5 max-pooled
 SnapKV on all 200 LongBench 2WikiMultihopQA examples. A single model prefill
 and unpooled attention-score pass per example serves both methods. Each
 example gets one shared `r100` prediction under the output root, followed by
-separate 70%, 50%, 30%, 20%, 10%, 5%, and 1% cache builds and decodes under
+separate 30%, 20%, 10%, 5%, and 1% cache builds and decodes under
 the two method directories. The progressive neighborhood width is 5 by
 default and can be set to 3; SnapKV's max-pooling width remains 5. The
 notebook runs CPU checks, a two-example GPU smoke test, the full two-T4 run,

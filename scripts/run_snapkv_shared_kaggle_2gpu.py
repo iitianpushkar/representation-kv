@@ -41,6 +41,7 @@ from score_longbench import score_condition
 RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
+NEIGHBORHOOD_PAIR_RATIOS = (0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "global_raw_topk", "random_global_topk", "progressive_cross_head",
            "progressive_cross_head_neighborhood",
@@ -68,11 +69,12 @@ def parse_args():
 
 
 def ratios_for(args):
+    if args.method == "progressive_neighborhood_snapkv_maxpool_pair":
+        return NEIGHBORHOOD_PAIR_RATIOS
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                        "random_global_topk", "progressive_cross_head",
                        "progressive_cross_head_neighborhood",
-                       "similarity_snapkv_pair",
-                       "progressive_neighborhood_snapkv_maxpool_pair"):
+                       "similarity_snapkv_pair"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
