@@ -20,6 +20,13 @@ example paired run, and a measured-memory comparison.
 
 ## Progressive cross-head ranks with neighborhood expansion on HotpotQA
 
+The same neighborhood method is available for all 200 LongBench
+2WikiMultihopQA examples in
+[`progressive_cross_head_neighborhood_2wikimqa_2gpu_kaggle.ipynb`](progressive_cross_head_neighborhood_2wikimqa_2gpu_kaggle.ipynb).
+It uses the same two-T4 shared-prefill runner, seven ratios, configurable
+width 3 or 5, 32,768-token context, and 32-token answer limit. Its output
+directory is separate from the HotpotQA run.
+
 Import [`progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb`](progressive_cross_head_neighborhood_hotpotqa_2gpu_kaggle.ipynb)
 to run the neighborhood variant on the same 200 HotpotQA examples and seven
 ratios as the per-head progressive experiment below. It shares one full
