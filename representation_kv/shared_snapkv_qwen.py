@@ -219,12 +219,13 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 assert snapshot.stage1_masks is not None
                 cache.store_prefill_scores(
                     layer, scores, key, value, snapshot.stage1_masks[layer])
-            else:
+            elif self.method == "snapkv_similarity_maxpool":
                 cache.store_prefill_scores(
                     layer, scores, key, value,
                     fallback_scores=(snapshot.raw_scores[layer]
-                                     if self.method == "snapkv_similarity_maxpool"
-                                     and snapshot.raw_scores is not None else None))
+                                     if snapshot.raw_scores is not None else None))
+            else:
+                cache.store_prefill_scores(layer, scores, key, value)
         cache.finish_token_pass()
         _sync(device)
         cache_build_seconds = time.perf_counter() - start
