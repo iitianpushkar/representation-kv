@@ -49,9 +49,11 @@ METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "cross_layer_pooled_stage3", "cross_layer_ablation_pair",
            "cross_layer_pyramid", "direct_cross_snapkv_pair")
 METHODS += ("similarity_snapkv_pair",)
+METHODS += ("progressive_neighborhood_snapkv_maxpool_pair",)
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 DIRECT_PAIR_LABELS = ("cross_head_only", "snapkv")
 SIMILARITY_PAIR_LABELS = ("snapkv_maxpool", "snapkv_similarity_maxpool")
+NEIGHBORHOOD_PAIR_LABELS = ("progressive_cross_head_neighborhood", "snapkv_maxpool")
 
 
 def parse_args():
@@ -69,7 +71,8 @@ def ratios_for(args):
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                        "random_global_topk", "progressive_cross_head",
                        "progressive_cross_head_neighborhood",
-                       "similarity_snapkv_pair"):
+                       "similarity_snapkv_pair",
+                       "progressive_neighborhood_snapkv_maxpool_pair"):
         return PAIR_RATIOS
     return PYRAMID_RATIOS if args.method == "cross_layer_pyramid" else RATIOS
 
@@ -88,6 +91,10 @@ def verify_shared_args(args):
     if args.method == "similarity_snapkv_pair" and (
             args.snapkv_kernel != 5 or not -1.0 <= args.similarity_threshold <= 1.0):
         raise ValueError("Similarity SnapKV requires width 5 and cosine threshold in [-1, 1]")
+    if args.method == "progressive_neighborhood_snapkv_maxpool_pair" and (
+            args.task != "2wikimqa" or args.snapkv_kernel != 5
+            or args.neighborhood_width not in (3, 5)):
+        raise ValueError("The paired run requires 2Wiki, max-pool width 5, and neighborhood width 3 or 5")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
     verify_inputs(check)
@@ -211,7 +218,18 @@ def run_worker(args, root, worker):
     paired = args.method == "cross_layer_ablation_pair"
     direct_pair = args.method == "direct_cross_snapkv_pair"
     similarity_pair = args.method == "similarity_snapkv_pair"
-    if similarity_pair:
+    neighborhood_pair = args.method == "progressive_neighborhood_snapkv_maxpool_pair"
+    if neighborhood_pair:
+        prefiller = SharedPrefillSnapKVQwen(
+            model, "progressive_cross_head_neighborhood", args.window, 1,
+            normalization=args.cross_head_normalization,
+            neighborhood_width=args.neighborhood_width)
+        decoders = {
+            NEIGHBORHOOD_PAIR_LABELS[0]: prefiller,
+            NEIGHBORHOOD_PAIR_LABELS[1]: SharedPrefillSnapKVQwen(
+                model, "snapkv_maxpool", args.window, args.snapkv_kernel),
+        }
+    elif similarity_pair:
         prefiller = SharedPrefillSnapKVQwen(model, "snapkv_no_pool", args.window, 1)
         decoders = {
             label: SharedPrefillSnapKVQwen(
@@ -252,6 +270,12 @@ def run_worker(args, root, worker):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
+    conditions = [
+        (label, ratio, name)
+        for label in decoders for ratio, name in zip(ratios_for(args), names)
+    ]
+    if neighborhood_pair:
+        conditions.insert(0, (None, 1.0, "r100"))
     prefills = 0
     for index, item in records(args.data_dir, args.task):
         if index >= total:
@@ -260,7 +284,7 @@ def run_worker(args, root, worker):
             continue
         pending = [
             (label, ratio, name)
-            for label in decoders for ratio, name in zip(ratios_for(args), names)
+            for label, ratio, name in conditions
             if not result_complete(*example_paths(
                 root / label if label else root, name, args.task, index),
                 save_trace=not similarity_pair)
@@ -279,7 +303,14 @@ def run_worker(args, root, worker):
                 random_seed=args.random_seed + index * model.config.num_hidden_layers)
         else:
             snapshot = prefiller.prefill(input_ids)
-        if similarity_pair:
+        if neighborhood_pair:
+            pooled = [max_pool_with_anchors(scores, args.snapkv_kernel)[0]
+                      for scores in snapshot.scores]
+            snapshots = {
+                NEIGHBORHOOD_PAIR_LABELS[0]: snapshot,
+                NEIGHBORHOOD_PAIR_LABELS[1]: replace(snapshot, scores=pooled),
+            }
+        elif similarity_pair:
             max_scores = []
             aware_scores = []
             excluded_entries = 0
@@ -314,8 +345,9 @@ def run_worker(args, root, worker):
         log.info("SHARED_PREFILL_DONE worker=%d index=%d seconds=%.2f",
                  worker, index, snapshot.seconds)
         for label, ratio, name in pending:
-            decoder = decoders[label]
-            result = decoder.decode_ratio(snapshots[label], ratio, max_new,
+            decoder = prefiller if neighborhood_pair and label is None else decoders[label]
+            condition_snapshot = snapshot if neighborhood_pair and label is None else snapshots[label]
+            result = decoder.decode_ratio(condition_snapshot, ratio, max_new,
                                           tokenizer.eos_token_id)
             method_root = root / label if label else root
             row_path, trace_path = example_paths(method_root, name, args.task, index)
@@ -352,13 +384,17 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
-    labels = (SIMILARITY_PAIR_LABELS if args.method == "similarity_snapkv_pair"
+    labels = ((None, *NEIGHBORHOOD_PAIR_LABELS)
+              if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
+              else SIMILARITY_PAIR_LABELS if args.method == "similarity_snapkv_pair"
               else DIRECT_PAIR_LABELS if args.method == "direct_cross_snapkv_pair"
               else PAIRED_LABELS if args.method == "cross_layer_ablation_pair"
               else (None,))
     for label in labels:
         method_root = root / label if label else root
-        for name in names:
+        method_names = ["r100"] if (args.method == "progressive_neighborhood_snapkv_maxpool_pair"
+                                   and label is None) else names
+        for name in method_names:
             rows = []
             for index in range(total):
                 row_path, trace_path = example_paths(
@@ -378,8 +414,9 @@ def finalize(args, root):
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
             temporary.replace(output)
             score_condition(args.longbench_code, method_root / name, [args.task])
-        write_summary(method_root, names, [args.task])
-        plot_summary(method_root)
+        write_summary(method_root, method_names, [args.task])
+        if label is not None or args.method != "progressive_neighborhood_snapkv_maxpool_pair":
+            plot_summary(method_root)
         log.info("METHOD_DONE method=%s summary=%s", label or args.method,
                  method_root / "curve_summary.csv")
     log.info("RUN_DONE examples=%d ratios=%s methods=%s", total, names, labels)
@@ -405,7 +442,8 @@ def main():
             if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                                "random_global_topk", "progressive_cross_head",
                                "progressive_cross_head_neighborhood",
-                               "similarity_snapkv_pair"):
+                               "similarity_snapkv_pair",
+                               "progressive_neighborhood_snapkv_maxpool_pair"):
                 baseline_args.method = "snapkv"
             check_full_baseline(args, root, model, tokenizer,
                                 compressor_factory=compressor_factory(baseline_args))
@@ -446,7 +484,12 @@ def main():
     (root / "parallel_plan.json").write_text(json.dumps({
         "0": "even example indices", "1": "odd example indices",
         "ratios_per_example": [ratio_name(ratio) for ratio in ratios_for(args)],
-        "methods_per_example": (list(SIMILARITY_PAIR_LABELS) if args.method == "similarity_snapkv_pair"
+        "shared_full_cache_condition": (
+            "r100" if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
+            else None),
+        "methods_per_example": (list(NEIGHBORHOOD_PAIR_LABELS)
+                                if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
+                                else list(SIMILARITY_PAIR_LABELS) if args.method == "similarity_snapkv_pair"
                                 else list(DIRECT_PAIR_LABELS) if args.method == "direct_cross_snapkv_pair"
                                 else list(PAIRED_LABELS) if args.method == "cross_layer_ablation_pair"
                                 else [args.method]),
