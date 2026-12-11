@@ -33,7 +33,8 @@ METHODS = ("progressive_cross_head_neighborhood", "snapkv_maxpool")
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=("prepare", "worker", "finalize"), default="prepare")
+    parser.add_argument("--phase", choices=("all", "prepare", "worker", "finalize"),
+                        default="all", help="Default runs the complete one-GPU experiment")
     parser.add_argument("--model-path", default=str(ROOT / "models/qwen2.5-7b-instruct"))
     parser.add_argument("--longbench-code", default=str(ROOT / "third_party/LongBench"))
     parser.add_argument("--data-dir", default=str(ROOT / "datasets/longbench-v1"))
@@ -314,7 +315,12 @@ def main():
         log.info("VERIFY_ONLY_DONE tasks=%s ratios=%s no_model_loaded=true",
                  args.tasks, args.ratios)
         return
-    if args.phase == "prepare":
+    if args.phase == "all":
+        prepare(args, root)
+        torch.cuda.empty_cache()
+        worker(args, root)
+        finalize(args, root)
+    elif args.phase == "prepare":
         prepare(args, root)
     elif args.phase == "worker":
         worker(args, root)

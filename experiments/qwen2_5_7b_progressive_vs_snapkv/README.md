@@ -18,22 +18,23 @@ each cache because retained K/V differ.
 
 ## Cluster run
 
-Use the same Qwen2.5-7B local checkpoint, virtual environment, cluster paths,
-and one H100 `3g.40gb` MIG allocation as the existing one-GPU attention-rank job.
-From the repository root on the cluster:
+Use the same Qwen2.5-7B local checkpoint and virtual environment as the
+existing one-GPU attention-rank experiment. Check inputs first, then put the
+second command in your existing one-GPU job after changing to the repository
+root and activating the environment:
 
 ```bash
 python scripts/run_progressive_snapkv_cluster.py --verify-only
-sbatch jobs/run_progressive_snapkv_7b_1gpu.slurm
+python -u scripts/run_progressive_snapkv_cluster.py
 ```
 
-The Slurm job checks a 100% compressed cache against unmodified Qwen, then
+The runner checks a 100% compressed cache against unmodified Qwen, then
 loads one model and runs all 11 conditions for each example. The
 32,768-token context is chunked into 128-query attention blocks to bound
-prefill memory. The job's 24-hour limit may require resubmission; completed
+prefill memory. If the allocation ends, rerun the same command; completed
 example conditions are skipped. To smoke test in an allocation, use a
 separate output directory and pass `--limit 2 --max-context 4096
---max-new-tokens 16` to the Slurm job.
+--max-new-tokens 16` to the Python runner.
 
 The default output is `results/qwen2_5_7b_progressive_vs_snapkv/`. Each
 condition contains atomic per-example JSON records under
