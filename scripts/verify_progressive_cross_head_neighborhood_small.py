@@ -2,6 +2,7 @@
 """CPU checks for same-head neighborhood propagation and final KV selection."""
 
 from pathlib import Path
+from dataclasses import replace
 import math
 import sys
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from representation_kv.cross_head_snapkv import (
 )
 from representation_kv.qwen import generate_full
 from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
+from representation_kv.similarity_snapkv import max_pool_with_anchors
 
 
 def check_selector():
@@ -113,7 +115,39 @@ def check_shared_prefill():
                 assert int(trace["neighborhood_width"]) == 5
 
 
+def check_four_head_pair():
+    """Exercise the Qwen7B KV-head count and both decoders on one snapshot."""
+    torch.manual_seed(456)
+    config = Qwen2Config(
+        vocab_size=128, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=4,
+        max_position_embeddings=128, attention_dropout=0.0,
+    )
+    model = Qwen2ForCausalLM(config).eval()
+    model.config._attn_implementation = "sdpa"
+    prompt = torch.randint(0, 128, (1, 45))
+    full = generate_full(model, prompt, 4, None)
+    cross = SharedPrefillSnapKVQwen(
+        model, "progressive_cross_head_neighborhood", window=3,
+        neighborhood_width=5)
+    snapkv = SharedPrefillSnapKVQwen(model, "snapkv_maxpool", window=3,
+                                    snapkv_kernel=5)
+    snapshot = cross.prefill(prompt)
+    assert cross.decode_ratio(snapshot, 1.0, 4, None).token_ids == full.token_ids
+    pooled = replace(snapshot, scores=[max_pool_with_anchors(scores, 5)[0]
+                                       for scores in snapshot.scores])
+    for ratio in (0.30, 0.20, 0.10, 0.05, 0.01):
+        cross_result = cross.decode_ratio(snapshot, ratio, 4, None)
+        snap_result = snapkv.decode_ratio(pooled, ratio, 4, None)
+        budget = math.floor(ratio * 4 * (prompt.shape[1] - 3))
+        assert all(sum(counts) == 12 + budget
+                   for counts in cross_result.head_counts_prefill)
+        assert len(cross_result.token_ids) > 0
+        assert len(snap_result.token_ids) > 0
+
+
 if __name__ == "__main__":
     check_selector()
     check_shared_prefill()
-    print("PASS: neighborhood propagation, overlap, per-head budgets, traces, full cache")
+    check_four_head_pair()
+    print("PASS: neighborhood propagation, four-head pair, budgets, traces, full cache")

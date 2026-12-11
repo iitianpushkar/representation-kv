@@ -11,6 +11,7 @@ import time
 import torch
 from transformers import AutoTokenizer, Qwen2ForCausalLM
 
+from representation_kv.chunked_attention import prefill_chunk_size, register_qwen_chunked_attention
 from representation_kv.longbench import DEFAULT_TASKS, encode_prompt, records, task_configs
 from representation_kv.progress import configure_logging, log
 from representation_kv.qwen import CompressedQwen, generate_full
@@ -36,9 +37,11 @@ def parse_args():
 
 def load_model_and_tokenizer(model_path: str):
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    backend = (register_qwen_chunked_attention()
+               if prefill_chunk_size() > 0 else "sdpa")
     model = Qwen2ForCausalLM.from_pretrained(
         model_path, local_files_only=True, dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        attn_implementation=backend,
     ).to(torch.device("cuda:0")).eval()
     if model.config.model_type != "qwen2" or model.config.num_hidden_layers != 28:
         raise ValueError("Expected Qwen2.5-7B-Instruct (28 Qwen2 layers)")

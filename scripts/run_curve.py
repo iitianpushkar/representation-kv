@@ -152,7 +152,11 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
                 if all(key in example for example in examples):
                     summary[key] = mean(key)
             if all(example.get("head_counts_prefill") is not None for example in examples):
-                for head in range(2):
+                head_count = len(examples[0]["head_counts_prefill"][0])
+                if any(len(layer) != head_count for example in examples
+                       for layer in example["head_counts_prefill"]):
+                    raise ValueError(f"Inconsistent KV head counts in {path}")
+                for head in range(head_count):
                     summary[f"head{head}_retention_prefill"] = sum(
                         sum(layer[head] for layer in example["head_counts_prefill"])
                         / (len(example["head_counts_prefill"]) * example["prompt_tokens"])
@@ -160,7 +164,8 @@ def write_summary(root: Path, names: list[str], tasks: list[str]):
             rows.append(summary)
     if rows:
         with (root / "curve_summary.csv").open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(
+                key for row in rows for key in row)))
             writer.writeheader()
             writer.writerows(rows)
     with (root / "truncation_report.csv").open("w", newline="", encoding="utf-8") as stream:
