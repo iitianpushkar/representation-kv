@@ -62,7 +62,7 @@ and no committed Slurm job file.
 
 The separate [cross-layer attention-rank experiment](experiments/qwen2_5_7b_attention_rank_curve/README.md)
 uses SnapKV-style prefill attention votes and a last-retained-layer Top-K rule;
-it includes single-GPU and four-GPU Slurm submission scripts under `jobs/`.
+it includes a single-GPU Slurm submission script under `jobs/`.
 The [Kaggle 3B guide](experiments/qwen2_5_3b_kaggle/README.md) runs the same
 method on one LongBench task with a repository mounted under `/kaggle/input`.
 It includes a two-GPU launcher for Kaggle's T4 pair.

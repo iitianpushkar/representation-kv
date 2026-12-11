@@ -60,7 +60,7 @@ sbatch jobs/run_attention_rank_curve_1gpu.slurm
 This cluster-specific Slurm file requests one `3g.40gb` H100 MIG GPU, one
 task, four CPUs, 48 GiB host RAM, and 24 hours. It activates the cluster
 virtual environment and runs `scripts/run_attention_rank_shared.py` with the
-same five tasks and eight ratios as the four-GPU job. For each prompt, the
+five tasks and eight ratios. For each prompt, the
 runner performs one full-context prefill, computes attention percentiles once
 per layer, and builds each ratio's cache from those shared tensors. It decodes
 the ratios separately and writes each prediction and trace immediately. If a
@@ -78,47 +78,6 @@ The default ratios are 100%, 70%, 50%, 30%, 20%, 10%, 5%, and 1%. The five
 default tasks are Qasper, HotpotQA, 2WikiMultihopQA, GovReport, and
 PassageRetrieval-en. The checkpoint loads once for the entire sweep. A
 100%-retention token comparison against unmodified Qwen runs before the sweep.
-
-### Four-GPU single-node run
-
-For the cluster paths and MIG GPU type supplied for this experiment, submit:
-
-```bash
-sbatch jobs/run_attention_rank_curve_4gpu.slurm
-```
-
-This requests one node with four `3g.40gb` H100 MIG devices via
-`--gpus-per-node`, four tasks, four CPUs per task, 48 GiB host RAM, and 48
-hours. The `srun` step binds one allocated GPU to each task. Worker model
-loads are serialized with a file lock to avoid four simultaneous CPU copies;
-inference still runs in parallel after each model reaches its GPU. The job first checks
-the 100% cache against unmodified Qwen on one GPU. It then launches four
-independent processes through `srun`; each loads Qwen once on its own visible
-GPU and runs two ratios. The default assignment is:
-
-| Worker | Ratios |
-| --- | --- |
-| 0 | 100%, 20% |
-| 1 | 70%, 10% |
-| 2 | 50%, 5% |
-| 3 | 30%, 1% |
-
-Each ratio writes to its usual `rXXX/` directory, so workers do not write the
-same prediction or score files. After all workers finish successfully, the
-job checks that every task has its expected example indices and score file,
-then writes the combined summary and plots. A worker failure stops the job
-before finalization. Resubmitting the same script resumes finished examples;
-the successful baseline check is reused. `worker_0.log` through
-`worker_3.log` provide separate progress logs. `parallel_plan.json` records
-the ratio assignment. The batch script uses the project and virtualenv paths
-from the supplied cluster example; adjust them if those paths differ.
-
-The shared output directory and run configuration are compatible with the
-single-GPU script when its arguments match. Do not run single-GPU and
-four-GPU jobs simultaneously against the same output directory. Confirm that
-the chosen node can allocate four of the requested MIG devices; the resource
-name and per-node availability are cluster specific. A 40 GiB MIG device is
-still responsible for a complete Qwen model and one condition at a time.
 
 ## Outputs and limits
 
