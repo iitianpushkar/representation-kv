@@ -1,5 +1,16 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## Qasper neighborhood versus max-pooled SnapKV
+
+Import [`progressive_neighborhood_vs_snapkv_maxpool_qasper_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_qasper_2gpu_kaggle.ipynb)
+for the same paired comparison on all 200 LongBench Qasper examples. It uses
+one prefill and attention-score pass per example, one shared `r100` baseline,
+and separate 30%, 20%, 10%, 5%, and 1% decodes for progressive cross-head
+neighborhood selection and width-5 max-pooled SnapKV. It uses Qasper's official
+128-token answer limit. A two-example smoke test precedes the full two-T4 run.
+Outputs include `paired_summary.csv`, `paired_comparison.csv`, and PNG plots
+of score versus measured KV retention and prefill KV memory.
+
 ## 2Wiki neighborhood versus max-pooled SnapKV with one full-cache baseline
 
 Import [`progressive_neighborhood_vs_snapkv_maxpool_2wikimqa_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_2wikimqa_2gpu_kaggle.ipynb)

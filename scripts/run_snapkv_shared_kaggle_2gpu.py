@@ -94,9 +94,8 @@ def verify_shared_args(args):
             args.snapkv_kernel != 5 or not -1.0 <= args.similarity_threshold <= 1.0):
         raise ValueError("Similarity SnapKV requires width 5 and cosine threshold in [-1, 1]")
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair" and (
-            args.task != "2wikimqa" or args.snapkv_kernel != 5
-            or args.neighborhood_width not in (3, 5)):
-        raise ValueError("The paired run requires 2Wiki, max-pool width 5, and neighborhood width 3 or 5")
+            args.snapkv_kernel != 5 or args.neighborhood_width not in (3, 5)):
+        raise ValueError("The paired run requires max-pool width 5 and neighborhood width 3 or 5")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
     verify_inputs(check)
