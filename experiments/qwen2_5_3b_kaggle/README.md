@@ -2,15 +2,18 @@
 
 ## GovReport and PassageRetrieval-en paired runs
 
-Import [`progressive_neighborhood_vs_snapkv_maxpool_gov_report_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_gov_report_2gpu_kaggle.ipynb)
-or [`progressive_neighborhood_vs_snapkv_maxpool_passage_retrieval_en_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_passage_retrieval_en_2gpu_kaggle.ipynb)
-for the two remaining staged LongBench tasks. Each runs all 200 examples with
+Import [`progressive_neighborhood_vs_snapkv_maxpool_gov_report_passage_retrieval_en_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_gov_report_passage_retrieval_en_2gpu_kaggle.ipynb)
+to run both tasks sequentially in one Kaggle session. Each runs all 200 examples with
 one prefill and attention-score pass per example, one shared `r100` baseline,
 and separate 30%, 20%, 10%, 5%, and 1% decodes for progressive cross-head
 neighborhood selection and width-5 max-pooled SnapKV. The notebooks use each
 task's official answer length: 512 tokens for GovReport and 32 for
-PassageRetrieval-en. Each includes a two-example smoke test, paired comparison
-CSV, and PNG plots against measured KV retention and prefill KV memory.
+PassageRetrieval-en. The combined notebook includes two-example smoke tests,
+separate resumable task roots, a combined comparison CSV, and two-panel PNG
+plots against measured KV retention and prefill KV memory. The
+[`GovReport`](progressive_neighborhood_vs_snapkv_maxpool_gov_report_2gpu_kaggle.ipynb)
+and [`PassageRetrieval-en`](progressive_neighborhood_vs_snapkv_maxpool_passage_retrieval_en_2gpu_kaggle.ipynb)
+single-task notebooks remain available.
 
 ## Qasper neighborhood versus max-pooled SnapKV
 
