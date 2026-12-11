@@ -1,5 +1,17 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+## GovReport and PassageRetrieval-en paired runs
+
+Import [`progressive_neighborhood_vs_snapkv_maxpool_gov_report_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_gov_report_2gpu_kaggle.ipynb)
+or [`progressive_neighborhood_vs_snapkv_maxpool_passage_retrieval_en_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_passage_retrieval_en_2gpu_kaggle.ipynb)
+for the two remaining staged LongBench tasks. Each runs all 200 examples with
+one prefill and attention-score pass per example, one shared `r100` baseline,
+and separate 30%, 20%, 10%, 5%, and 1% decodes for progressive cross-head
+neighborhood selection and width-5 max-pooled SnapKV. The notebooks use each
+task's official answer length: 512 tokens for GovReport and 32 for
+PassageRetrieval-en. Each includes a two-example smoke test, paired comparison
+CSV, and PNG plots against measured KV retention and prefill KV memory.
+
 ## Qasper neighborhood versus max-pooled SnapKV
 
 Import [`progressive_neighborhood_vs_snapkv_maxpool_qasper_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_qasper_2gpu_kaggle.ipynb)
