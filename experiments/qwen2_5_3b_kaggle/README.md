@@ -1,5 +1,10 @@
 # Qwen2.5-3B attention-rank experiment on Kaggle
 
+The [progressive-neighborhood versus SnapKV LongBench report](progressive_neighborhood_vs_snapkv_longbench_report.md)
+compiles the method, full reported results for four tasks, and comparison
+findings. Its [results CSV](progressive_neighborhood_vs_snapkv_results.csv)
+preserves the supplied scores, prefill KV memory, and available decode speeds.
+
 ## GovReport and PassageRetrieval-en paired runs
 
 Import [`progressive_neighborhood_vs_snapkv_maxpool_gov_report_passage_retrieval_en_2gpu_kaggle.ipynb`](progressive_neighborhood_vs_snapkv_maxpool_gov_report_passage_retrieval_en_2gpu_kaggle.ipynb)

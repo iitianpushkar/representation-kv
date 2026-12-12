@@ -1,0 +1,23 @@
+task,metric,examples,requested_retention_percent,progressive_score,snapkv_score,progressive_minus_snapkv,progressive_kv_mib_prefill,snapkv_kv_mib_prefill,progressive_decode_tokens_per_second,snapkv_decode_tokens_per_second,full_cache_score,full_cache_kv_mib_prefill,run_design
+2wikimqa,QA F1,200,1,30.06,30.30,-0.24,3.767783,3.794062,19.173506,23.323443,36.33,266.309121,paired_shared_prefill
+2wikimqa,QA F1,200,5,33.79,35.30,-1.51,14.376006,14.401055,19.061576,22.836583,36.33,266.309121,paired_shared_prefill
+2wikimqa,QA F1,200,10,34.42,35.42,-1.00,27.636416,27.659531,18.944562,22.17107,36.33,266.309121,paired_shared_prefill
+2wikimqa,QA F1,200,20,35.13,36.13,-1.00,54.154512,54.177012,17.822681,20.843163,36.33,266.309121,paired_shared_prefill
+2wikimqa,QA F1,200,30,35.81,36.17,-0.36,80.672959,80.696777,16.508118,19.367637,36.33,266.309121,paired_shared_prefill
+qasper,QA F1,200,1,17.70,19.87,-2.17,2.94082,2.968066,19.475172,23.64114,37.13,183.565547,paired_shared_prefill
+qasper,QA F1,200,5,28.64,26.43,+2.21,10.238906,10.264219,19.358248,23.119985,37.13,183.565547,paired_shared_prefill
+qasper,QA F1,200,10,32.14,32.16,-0.02,19.362129,19.385859,19.347434,22.812713,37.13,183.565547,paired_shared_prefill
+qasper,QA F1,200,20,35.74,35.67,+0.07,37.606201,37.627207,18.717566,21.719515,37.13,183.565547,paired_shared_prefill
+qasper,QA F1,200,30,35.85,36.12,-0.27,55.850098,55.874355,17.824474,20.59259,37.13,183.565547,paired_shared_prefill
+passage_retrieval_en,retrieval score,200,1,33.50,35.50,-2.00,5.655322,5.681602,18.963085,22.720812,50.0,455.066719,paired_shared_prefill
+passage_retrieval_en,retrieval score,200,5,46.00,50.50,-4.50,23.814492,23.839805,18.949073,22.42748,50.0,455.066719,paired_shared_prefill
+passage_retrieval_en,retrieval score,200,10,46.00,50.00,-4.00,46.512246,46.535449,18.220814,21.168095,50.0,455.066719,paired_shared_prefill
+passage_retrieval_en,retrieval score,200,20,49.00,50.00,-1.00,91.90626,91.927969,15.975286,18.749889,50.0,455.066719,paired_shared_prefill
+passage_retrieval_en,retrieval score,200,30,50.50,50.00,+0.50,137.300361,137.322773,14.178278,16.773881,50.0,455.066719,paired_shared_prefill
+hotpotqa,QA F1,200,1,37.57,39.83,-2.26,5.84,5.87,,,,,separate_curves
+hotpotqa,QA F1,200,5,43.72,45.60,-1.88,24.75,24.77,,,,,separate_curves
+hotpotqa,QA F1,200,10,46.49,46.00,+0.49,48.38,48.4,,,,,separate_curves
+hotpotqa,QA F1,200,20,46.68,45.93,+0.75,95.64,95.66,,,,,separate_curves
+hotpotqa,QA F1,200,30,46.56,46.47,+0.09,142.9,142.93,,,,,separate_curves
+hotpotqa,QA F1,200,50,46.19,46.59,-0.40,237.44,237.44,,,,,separate_curves
+hotpotqa,QA F1,200,70,46.61,46.45,+0.16,331.95,331.98,,,,,separate_curves
