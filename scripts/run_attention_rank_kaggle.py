@@ -301,6 +301,7 @@ def config_for(args):
         config["sweep_methods"] = [
             f"snapkv_cross_head_fusion_a{round(alpha * 100):03d}"
             for alpha in args.fusion_alphas]
+        config["save_score_traces"] = False
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
         config["fusion_formula"] = "(1-alpha)*percentile(maxpool(raw))+alpha*(1+percentile(raw)-mean_other_heads(percentile(raw)))/2"

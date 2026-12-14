@@ -242,6 +242,7 @@ def run_worker(args, root, worker):
     similarity_pair = args.method == "similarity_snapkv_pair"
     neighborhood_pair = args.method == "progressive_neighborhood_snapkv_maxpool_pair"
     fusion_sweep = args.method == "snapkv_cross_head_fusion_sweep"
+    save_trace = not (similarity_pair or fusion_sweep)
     if fusion_sweep:
         prefiller = SharedPrefillSnapKVQwen(model, "snapkv_no_pool", args.window, 1)
         decoders = {
@@ -317,7 +318,7 @@ def run_worker(args, root, worker):
             for label, ratio, name in conditions
             if not result_complete(*example_paths(
                 root / label if label else root, name, args.task, index),
-                save_trace=not similarity_pair)
+                save_trace=save_trace)
         ]
         if not pending:
             continue
@@ -402,7 +403,7 @@ def run_worker(args, root, worker):
                                           tokenizer.eos_token_id)
             method_root = root / label if label else root
             row_path, trace_path = example_paths(method_root, name, args.task, index)
-            if similarity_pair:
+            if not save_trace:
                 relative_trace = None
             else:
                 trace_path.parent.mkdir(parents=True, exist_ok=True)
@@ -454,7 +455,8 @@ def finalize(args, root):
                     method_root, name, args.task, index)
                 if not result_complete(
                         row_path, trace_path,
-                        save_trace=args.method != "similarity_snapkv_pair"):
+                        save_trace=args.method not in (
+                            "similarity_snapkv_pair", "snapkv_cross_head_fusion_sweep")):
                     raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
                 row = json.loads(row_path.read_text())
                 if row["index"] != index:
@@ -468,7 +470,9 @@ def finalize(args, root):
             temporary.replace(output)
             score_condition(args.longbench_code, method_root / name, [args.task])
         write_summary(method_root, method_names, [args.task])
-        if label is not None or args.method != "progressive_neighborhood_snapkv_maxpool_pair":
+        if args.method != "snapkv_cross_head_fusion_sweep" and (
+                label is not None
+                or args.method != "progressive_neighborhood_snapkv_maxpool_pair"):
             plot_summary(method_root)
         log.info("METHOD_DONE method=%s summary=%s", label or args.method,
                  method_root / "curve_summary.csv")
