@@ -84,11 +84,12 @@ def check_shared_prefill():
         for scores in fused_snapshots:
             result = fused_decoder.decode_ratio(scores, ratio, 4, None)
             expected = math.ceil(ratio * historical) + 3
-            assert all(row == [expected, expected]
-                       for row in result.head_counts_prefill)
+            assert result.layer_counts_prefill == [expected] * config.num_hidden_layers
+            assert result.head_counts_prefill is None
             assert len(result.token_ids) > 0
-            assert all(mask[:, -3:].all()
-                       for mask in fused_decoder.cache.prefill_selected)
+            for mask in fused_decoder.cache.prefill_selected:
+                assert mask.sum(dim=1).tolist() == [expected, expected]
+                assert mask[:, -3:].all()
 
 
 if __name__ == "__main__":
