@@ -64,6 +64,7 @@ def make_parser():
                                              "direct_cross_snapkv_pair",
                                              "similarity_snapkv_pair",
                                              "progressive_neighborhood_snapkv_maxpool_pair",
+                                             "snapkv_cross_head_fusion_sweep",
                                              "cross_layer_pyramid"),
                         default="attention_rank")
     parser.add_argument("--window", type=int, default=32)
@@ -73,6 +74,9 @@ def make_parser():
                         help="Odd-width average pooling kernel for SnapKV")
     parser.add_argument("--similarity-threshold", type=float, default=0.65,
                         help="Cosine cutoff for similarity-aware SnapKV pooling")
+    parser.add_argument("--fusion-alphas", nargs="+", type=float,
+                        default=[0.2, 0.5, 0.8, 1.0],
+                        help="Cross-head weights for the shared-prefill SnapKV fusion sweep")
     parser.add_argument("--random-seed", type=int, default=12345,
                         help="Base seed for global random KV selection")
     parser.add_argument("--cross-head-normalization", choices=("percentile",),
@@ -246,6 +250,8 @@ def output_name(args):
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair":
         return (f"qwen2_5_3b_progressive_neighborhood_snapkv_maxpool"
                 f"_w{args.neighborhood_width}_{args.task}")
+    if args.method == "snapkv_cross_head_fusion_sweep":
+        return f"qwen2_5_3b_snapkv_cross_head_fusion_only_sweep_w{args.snapkv_kernel}_{args.task}"
     if args.method == "cross_layer_pyramid":
         return f"qwen2_5_3b_cross_layer_pyramid_{args.task}"
     return f"qwen2_5_3b_attention_rank_no_pool_{args.task}"
@@ -256,6 +262,8 @@ def config_for(args):
     config.pop("prune_pair_traces", None)
     if args.method != "similarity_snapkv_pair":
         config.pop("similarity_threshold", None)
+    if args.method != "snapkv_cross_head_fusion_sweep":
+        config.pop("fusion_alphas", None)
     if args.method != "random_global_topk":
         config.pop("random_seed", None)
     if args.method not in ("progressive_cross_head",
@@ -288,6 +296,14 @@ def config_for(args):
         config["shared_full_cache_condition"] = "r100"
         config["prefills_per_example"] = 1
         config["score_passes_per_example"] = 1
+        config["max_pooling_width"] = args.snapkv_kernel
+    if args.method == "snapkv_cross_head_fusion_sweep":
+        config["sweep_methods"] = [
+            f"snapkv_cross_head_fusion_a{round(alpha * 100):03d}"
+            for alpha in args.fusion_alphas]
+        config["prefills_per_example"] = 1
+        config["score_passes_per_example"] = 1
+        config["fusion_formula"] = "(1-alpha)*percentile(maxpool(raw))+alpha*(1+percentile(raw)-mean_other_heads(percentile(raw)))/2"
         config["max_pooling_width"] = args.snapkv_kernel
     if args.method in ("progressive_cross_head",
                        "progressive_cross_head_neighborhood"):
@@ -359,7 +375,8 @@ def main():
     if args.method.startswith("cross_layer_") or args.method in (
             "global_raw_topk", "random_global_topk", "progressive_cross_head",
             "progressive_cross_head_neighborhood", "similarity_snapkv_pair",
-            "progressive_neighborhood_snapkv_maxpool_pair"):
+            "progressive_neighborhood_snapkv_maxpool_pair",
+            "snapkv_cross_head_fusion_sweep"):
         raise ValueError("Use run_snapkv_shared_kaggle_2gpu.py for this method")
     if args.output_dir is None:
         args.output_dir = f"/kaggle/working/{output_name(args)}"

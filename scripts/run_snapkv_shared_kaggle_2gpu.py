@@ -24,6 +24,7 @@ from representation_kv.attention_rank_qwen import SharedPrefillAttentionRankQwen
 from representation_kv.longbench import encode_prompt, records, task_configs
 from representation_kv.progress import configure_logging, log
 from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
+from representation_kv.snapkv_cross_head_fusion import fused_snapkv_scores
 from representation_kv.similarity_snapkv import (
     max_pool_with_anchors, similarity_aware_max_pool,
 )
@@ -42,6 +43,7 @@ RATIOS = (0.10, 0.05, 0.01)
 PYRAMID_RATIOS = (0.10, 0.05, 0.01, 0.005, 0.001)
 PAIR_RATIOS = (0.70, 0.50, 0.30, 0.20, 0.10, 0.05, 0.01)
 NEIGHBORHOOD_PAIR_RATIOS = (0.30, 0.20, 0.10, 0.05, 0.01)
+FUSION_SWEEP_RATIOS = (0.30, 0.20, 0.10, 0.05, 0.01)
 METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "global_raw_topk", "random_global_topk", "progressive_cross_head",
            "progressive_cross_head_neighborhood",
@@ -51,10 +53,16 @@ METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
            "cross_layer_pyramid", "direct_cross_snapkv_pair")
 METHODS += ("similarity_snapkv_pair",)
 METHODS += ("progressive_neighborhood_snapkv_maxpool_pair",)
+METHODS += ("snapkv_cross_head_fusion_sweep",)
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 DIRECT_PAIR_LABELS = ("cross_head_only", "snapkv")
 SIMILARITY_PAIR_LABELS = ("snapkv_maxpool", "snapkv_similarity_maxpool")
 NEIGHBORHOOD_PAIR_LABELS = ("progressive_cross_head_neighborhood", "snapkv_maxpool")
+
+
+def fusion_sweep_labels(alphas):
+    return tuple(f"snapkv_cross_head_fusion_a{round(alpha * 100):03d}"
+                 for alpha in alphas)
 
 
 def parse_args():
@@ -71,6 +79,8 @@ def parse_args():
 def ratios_for(args):
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair":
         return NEIGHBORHOOD_PAIR_RATIOS
+    if args.method == "snapkv_cross_head_fusion_sweep":
+        return FUSION_SWEEP_RATIOS
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                        "random_global_topk", "progressive_cross_head",
                        "progressive_cross_head_neighborhood",
@@ -96,6 +106,15 @@ def verify_shared_args(args):
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair" and (
             args.snapkv_kernel != 5 or args.neighborhood_width not in (3, 5)):
         raise ValueError("The paired run requires max-pool width 5 and neighborhood width 3 or 5")
+    if args.method == "snapkv_cross_head_fusion_sweep":
+        alphas = args.fusion_alphas
+        if (args.snapkv_kernel != 5 or not alphas
+                or alphas != sorted(alphas)
+                or len(set(alphas)) != len(alphas)
+                or any(not 0.0 <= alpha <= 1.0
+                       or abs(alpha * 100 - round(alpha * 100)) > 1e-8
+                       for alpha in alphas)):
+            raise ValueError("Score fusion requires width 5 and unique ascending alphas in [0, 1] at percent precision")
     check = argparse.Namespace(**vars(args))
     check.ratios = [1.0, *args.ratios]
     verify_inputs(check)
@@ -119,6 +138,7 @@ def read_config(path):
     args.cross_head_normalization = getattr(args, "cross_head_normalization", "percentile")
     args.neighborhood_width = getattr(args, "neighborhood_width", 5)
     args.similarity_threshold = getattr(args, "similarity_threshold", 0.65)
+    args.fusion_alphas = getattr(args, "fusion_alphas", [0.2, 0.5, 0.8, 1.0])
     return args
 
 
@@ -210,7 +230,8 @@ def run_worker(args, root, worker):
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Each worker must see one GPU")
     report = root / "baseline_check.json"
-    if not report.exists() or json.loads(report.read_text()).get("matched") is not True:
+    if args.method != "snapkv_cross_head_fusion_sweep" and (
+            not report.exists() or json.loads(report.read_text()).get("matched") is not True):
         raise RuntimeError("Full-cache baseline check must pass first")
     with (root / ".model_load.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -220,7 +241,15 @@ def run_worker(args, root, worker):
     direct_pair = args.method == "direct_cross_snapkv_pair"
     similarity_pair = args.method == "similarity_snapkv_pair"
     neighborhood_pair = args.method == "progressive_neighborhood_snapkv_maxpool_pair"
-    if neighborhood_pair:
+    fusion_sweep = args.method == "snapkv_cross_head_fusion_sweep"
+    if fusion_sweep:
+        prefiller = SharedPrefillSnapKVQwen(model, "snapkv_no_pool", args.window, 1)
+        decoders = {
+            label: SharedPrefillSnapKVQwen(
+                model, "snapkv_fused", args.window, args.snapkv_kernel)
+            for label in fusion_sweep_labels(args.fusion_alphas)
+        }
+    elif neighborhood_pair:
         prefiller = SharedPrefillSnapKVQwen(
             model, "progressive_cross_head_neighborhood", args.window, 1,
             normalization=args.cross_head_normalization,
@@ -304,7 +333,28 @@ def run_worker(args, root, worker):
                 random_seed=args.random_seed + index * model.config.num_hidden_layers)
         else:
             snapshot = prefiller.prefill(input_ids)
-        if neighborhood_pair:
+        if fusion_sweep:
+            torch.cuda.synchronize(input_ids.device)
+            score_start = time.perf_counter()
+            components = []
+            for scores in snapshot.scores:
+                _, pooled_pct, _, relative = fused_snapkv_scores(
+                    scores, args.snapkv_kernel, 0.0)
+                components.append((pooled_pct, relative))
+            torch.cuda.synchronize(input_ids.device)
+            components_seconds = time.perf_counter() - score_start
+            snapshots = {}
+            for alpha, label in zip(args.fusion_alphas,
+                                    fusion_sweep_labels(args.fusion_alphas)):
+                score_start = time.perf_counter()
+                fused = [(1.0 - alpha) * pooled_pct + alpha * relative
+                         for pooled_pct, relative in components]
+                torch.cuda.synchronize(input_ids.device)
+                blend_seconds = time.perf_counter() - score_start
+                snapshots[label] = replace(
+                    snapshot, scores=fused,
+                    seconds=snapshot.seconds + components_seconds + blend_seconds)
+        elif neighborhood_pair:
             pooled = [max_pool_with_anchors(scores, args.snapkv_kernel)[0]
                       for scores in snapshot.scores]
             snapshots = {
@@ -385,7 +435,9 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
-    labels = ((None, *NEIGHBORHOOD_PAIR_LABELS)
+    labels = (fusion_sweep_labels(args.fusion_alphas)
+              if args.method == "snapkv_cross_head_fusion_sweep"
+              else (None, *NEIGHBORHOOD_PAIR_LABELS)
               if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
               else SIMILARITY_PAIR_LABELS if args.method == "similarity_snapkv_pair"
               else DIRECT_PAIR_LABELS if args.method == "direct_cross_snapkv_pair"
@@ -488,7 +540,9 @@ def main():
         "shared_full_cache_condition": (
             "r100" if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
             else None),
-        "methods_per_example": (list(NEIGHBORHOOD_PAIR_LABELS)
+        "methods_per_example": (list(fusion_sweep_labels(args.fusion_alphas))
+                                if args.method == "snapkv_cross_head_fusion_sweep"
+                                else list(NEIGHBORHOOD_PAIR_LABELS)
                                 if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
                                 else list(SIMILARITY_PAIR_LABELS) if args.method == "similarity_snapkv_pair"
                                 else list(DIRECT_PAIR_LABELS) if args.method == "direct_cross_snapkv_pair"
@@ -499,7 +553,8 @@ def main():
                                       else None,
     }, indent=2) + "\n")
     report = root / "baseline_check.json"
-    if not report.exists() or json.loads(report.read_text()).get("matched") is not True:
+    if args.method != "snapkv_cross_head_fusion_sweep" and (
+            not report.exists() or json.loads(report.read_text()).get("matched") is not True):
         subprocess.run(child_command("baseline", config_path),
                        env=child_env(devices[0]), check=True)
     processes = [subprocess.Popen(child_command("worker", config_path, worker),

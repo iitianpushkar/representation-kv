@@ -40,6 +40,7 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                  normalization: str = "percentile",
                  neighborhood_width: int = 5):
         if method not in ("snapkv", "snapkv_no_pool", "snapkv_maxpool",
+                          "snapkv_fused",
                           "snapkv_similarity_maxpool", "cross_head_snapkv",
                           "cross_head_only", "global_raw_topk", "random_global_topk",
                           "progressive_cross_head", "progressive_cross_head_neighborhood",
@@ -202,11 +203,13 @@ class SharedPrefillSnapKVQwen(SnapKVQwen):
                 normalization=self.normalization,
                 neighborhood_width=self.neighborhood_width)
         else:
-            paired_max = self.method in ("snapkv_maxpool", "snapkv_similarity_maxpool")
+            paired_max = self.method in ("snapkv_maxpool", "snapkv_similarity_maxpool",
+                                         "snapkv_fused")
             cache = SnapKVCache(
                 len(snapshot.keys), ratio, self.window,
                 self.snapkv_kernel if paired_max else self.scoring_kernel,
                 ("similarity_aware_max" if self.method == "snapkv_similarity_maxpool"
+                 else "maxpool_cross_head_fusion" if self.method == "snapkv_fused"
                  else "max" if paired_max else "average"))
         device = snapshot.first_token.device
         _sync(device)
