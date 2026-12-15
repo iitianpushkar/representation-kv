@@ -24,7 +24,9 @@ from representation_kv.attention_rank_qwen import SharedPrefillAttentionRankQwen
 from representation_kv.longbench import encode_prompt, records, task_configs
 from representation_kv.progress import configure_logging, log
 from representation_kv.shared_snapkv_qwen import SharedPrefillSnapKVQwen
-from representation_kv.snapkv_cross_head_fusion import fused_snapkv_scores
+from representation_kv.snapkv_cross_head_fusion import (
+    fused_snapkv_scores, rank_weighted_snapkv_scores,
+)
 from representation_kv.similarity_snapkv import (
     max_pool_with_anchors, similarity_aware_max_pool,
 )
@@ -54,14 +56,17 @@ METHODS = ("snapkv", "snapkv_no_pool", "cross_head_snapkv", "cross_head_only",
 METHODS += ("similarity_snapkv_pair",)
 METHODS += ("progressive_neighborhood_snapkv_maxpool_pair",)
 METHODS += ("snapkv_cross_head_fusion_sweep",)
+METHODS += ("snapkv_rank_weighted_fusion_sweep",)
 PAIRED_LABELS = ("stage1_stage2_only", "stage1_stage3_pooled")
 DIRECT_PAIR_LABELS = ("cross_head_only", "snapkv")
 SIMILARITY_PAIR_LABELS = ("snapkv_maxpool", "snapkv_similarity_maxpool")
 NEIGHBORHOOD_PAIR_LABELS = ("progressive_cross_head_neighborhood", "snapkv_maxpool")
 
 
-def fusion_sweep_labels(alphas):
-    return tuple(f"snapkv_cross_head_fusion_a{round(alpha * 100):03d}"
+def fusion_sweep_labels(alphas, method="snapkv_cross_head_fusion_sweep"):
+    prefix = ("snapkv_rank_weighted_fusion" if method == "snapkv_rank_weighted_fusion_sweep"
+              else "snapkv_cross_head_fusion")
+    return tuple(f"{prefix}_a{round(alpha * 100):03d}"
                  for alpha in alphas)
 
 
@@ -79,7 +84,8 @@ def parse_args():
 def ratios_for(args):
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair":
         return NEIGHBORHOOD_PAIR_RATIOS
-    if args.method == "snapkv_cross_head_fusion_sweep":
+    if args.method in ("snapkv_cross_head_fusion_sweep",
+                       "snapkv_rank_weighted_fusion_sweep"):
         return FUSION_SWEEP_RATIOS
     if args.method in ("direct_cross_snapkv_pair", "global_raw_topk",
                        "random_global_topk", "progressive_cross_head",
@@ -106,7 +112,8 @@ def verify_shared_args(args):
     if args.method == "progressive_neighborhood_snapkv_maxpool_pair" and (
             args.snapkv_kernel != 5 or args.neighborhood_width not in (3, 5)):
         raise ValueError("The paired run requires max-pool width 5 and neighborhood width 3 or 5")
-    if args.method == "snapkv_cross_head_fusion_sweep":
+    if args.method in ("snapkv_cross_head_fusion_sweep",
+                       "snapkv_rank_weighted_fusion_sweep"):
         alphas = args.fusion_alphas
         if (args.snapkv_kernel != 5 or not alphas
                 or alphas != sorted(alphas)
@@ -230,7 +237,8 @@ def run_worker(args, root, worker):
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Each worker must see one GPU")
     report = root / "baseline_check.json"
-    if args.method != "snapkv_cross_head_fusion_sweep" and (
+    if args.method not in ("snapkv_cross_head_fusion_sweep",
+                            "snapkv_rank_weighted_fusion_sweep") and (
             not report.exists() or json.loads(report.read_text()).get("matched") is not True):
         raise RuntimeError("Full-cache baseline check must pass first")
     with (root / ".model_load.lock").open("w") as lock:
@@ -241,14 +249,15 @@ def run_worker(args, root, worker):
     direct_pair = args.method == "direct_cross_snapkv_pair"
     similarity_pair = args.method == "similarity_snapkv_pair"
     neighborhood_pair = args.method == "progressive_neighborhood_snapkv_maxpool_pair"
-    fusion_sweep = args.method == "snapkv_cross_head_fusion_sweep"
+    fusion_sweep = args.method in ("snapkv_cross_head_fusion_sweep",
+                                   "snapkv_rank_weighted_fusion_sweep")
     save_trace = not (similarity_pair or fusion_sweep)
     if fusion_sweep:
         prefiller = SharedPrefillSnapKVQwen(model, "snapkv_no_pool", args.window, 1)
         decoders = {
             label: SharedPrefillSnapKVQwen(
                 model, "snapkv_fused", args.window, args.snapkv_kernel)
-            for label in fusion_sweep_labels(args.fusion_alphas)
+            for label in fusion_sweep_labels(args.fusion_alphas, args.method)
         }
     elif neighborhood_pair:
         prefiller = SharedPrefillSnapKVQwen(
@@ -339,17 +348,21 @@ def run_worker(args, root, worker):
             score_start = time.perf_counter()
             components = []
             for scores in snapshot.scores:
-                _, pooled_pct, _, relative = fused_snapkv_scores(
-                    scores, args.snapkv_kernel, 0.0)
-                components.append((pooled_pct, relative))
+                if args.method == "snapkv_rank_weighted_fusion_sweep":
+                    _, pooled_pct, _, cross_head, _ = rank_weighted_snapkv_scores(
+                        scores, args.snapkv_kernel, 0.0)
+                else:
+                    _, pooled_pct, _, cross_head = fused_snapkv_scores(
+                        scores, args.snapkv_kernel, 0.0)
+                components.append((pooled_pct, cross_head))
             torch.cuda.synchronize(input_ids.device)
             components_seconds = time.perf_counter() - score_start
             snapshots = {}
             for alpha, label in zip(args.fusion_alphas,
-                                    fusion_sweep_labels(args.fusion_alphas)):
+                                    fusion_sweep_labels(args.fusion_alphas, args.method)):
                 score_start = time.perf_counter()
-                fused = [(1.0 - alpha) * pooled_pct + alpha * relative
-                         for pooled_pct, relative in components]
+                fused = [(1.0 - alpha) * pooled_pct + alpha * cross_head
+                         for pooled_pct, cross_head in components]
                 torch.cuda.synchronize(input_ids.device)
                 blend_seconds = time.perf_counter() - score_start
                 snapshots[label] = replace(
@@ -436,8 +449,9 @@ def finalize(args, root):
     total = sum(1 for _ in records(args.data_dir, args.task))
     total = min(total, args.limit) if args.limit else total
     names = [ratio_name(ratio) for ratio in ratios_for(args)]
-    labels = (fusion_sweep_labels(args.fusion_alphas)
-              if args.method == "snapkv_cross_head_fusion_sweep"
+    labels = (fusion_sweep_labels(args.fusion_alphas, args.method)
+              if args.method in ("snapkv_cross_head_fusion_sweep",
+                                 "snapkv_rank_weighted_fusion_sweep")
               else (None, *NEIGHBORHOOD_PAIR_LABELS)
               if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
               else SIMILARITY_PAIR_LABELS if args.method == "similarity_snapkv_pair"
@@ -456,7 +470,8 @@ def finalize(args, root):
                 if not result_complete(
                         row_path, trace_path,
                         save_trace=args.method not in (
-                            "similarity_snapkv_pair", "snapkv_cross_head_fusion_sweep")):
+                            "similarity_snapkv_pair", "snapkv_cross_head_fusion_sweep",
+                            "snapkv_rank_weighted_fusion_sweep")):
                     raise RuntimeError(f"Incomplete result: {row_path} / {trace_path}")
                 row = json.loads(row_path.read_text())
                 if row["index"] != index:
@@ -470,7 +485,8 @@ def finalize(args, root):
             temporary.replace(output)
             score_condition(args.longbench_code, method_root / name, [args.task])
         write_summary(method_root, method_names, [args.task])
-        if args.method != "snapkv_cross_head_fusion_sweep" and (
+        if args.method not in ("snapkv_cross_head_fusion_sweep",
+                                "snapkv_rank_weighted_fusion_sweep") and (
                 label is not None
                 or args.method != "progressive_neighborhood_snapkv_maxpool_pair"):
             plot_summary(method_root)
@@ -544,8 +560,9 @@ def main():
         "shared_full_cache_condition": (
             "r100" if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
             else None),
-        "methods_per_example": (list(fusion_sweep_labels(args.fusion_alphas))
-                                if args.method == "snapkv_cross_head_fusion_sweep"
+        "methods_per_example": (list(fusion_sweep_labels(args.fusion_alphas, args.method))
+                                if args.method in ("snapkv_cross_head_fusion_sweep",
+                                                   "snapkv_rank_weighted_fusion_sweep")
                                 else list(NEIGHBORHOOD_PAIR_LABELS)
                                 if args.method == "progressive_neighborhood_snapkv_maxpool_pair"
                                 else list(SIMILARITY_PAIR_LABELS) if args.method == "similarity_snapkv_pair"
@@ -557,7 +574,8 @@ def main():
                                       else None,
     }, indent=2) + "\n")
     report = root / "baseline_check.json"
-    if args.method != "snapkv_cross_head_fusion_sweep" and (
+    if args.method not in ("snapkv_cross_head_fusion_sweep",
+                            "snapkv_rank_weighted_fusion_sweep") and (
             not report.exists() or json.loads(report.read_text()).get("matched") is not True):
         subprocess.run(child_command("baseline", config_path),
                        env=child_env(devices[0]), check=True)
